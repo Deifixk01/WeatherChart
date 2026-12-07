@@ -907,16 +907,17 @@ function render() {
 
   app.innerHTML = [
     heroHTML(M),
+    dailyHTML(M),
     alertsHTML(),
-    routeHTML(),
+    route.length >= 2 ? routeHTML() : '',
     snowHTML(M),
     nowcastHTML(M),
     hourlyHTML(M),
     compareHTML(M),
     gridHTML(M),
-    dailyHTML(M),
     afdHTML(),
     tilesHTML(M),
+    route.length < 2 ? routeSetupHTML() : '',
     sourcesHTML(),
     footerHTML(),
   ].join('');
@@ -1915,18 +1916,8 @@ document.addEventListener('visibilitychange', () => {
    checked at the time you'd reach it, across several models.             */
 const ROUTE_MODELS = [['ecmwf', 'ecmwf_ifs025'], ['gfs', 'gfs_seamless'], ['icon', 'icon_seamless'], ['gem', 'gem_seamless'], ['ukmo', 'ukmo_seamless'], ['nbm', 'ncep_nbm_conus']];
 const ROUTE_VARS = 'temperature_2m,precipitation,snowfall,precipitation_probability,weather_code,wind_gusts_10m';
-const PLACE_BY_NAME = (n) => QUICK.find((p) => p.name === n);
-// Waypoints on the usual drive: US-95 to Worley, over to Rockford, Dishman-Mica Rd, Sprague, Fancher north to Trent.
-// kmh = rough average speed for the leg that ends at that stop.
-const ROUTE_POINTS = [
-  { name: 'Worley', admin1: 'Idaho · US-95', lat: 47.4007, lon: -116.9171, kmh: 90 },
-  { name: 'Rockford', admin1: 'Washington · SR-27', lat: 47.4512, lon: -117.1309, kmh: 88 },
-  { name: 'Mica', admin1: 'Washington · Dishman-Mica Rd', lat: 47.5561, lon: -117.2122, kmh: 80 },
-  { name: 'Sprague at Dishman', admin1: 'Spokane Valley · Sprague Ave', lat: 47.6568, lon: -117.2735, kmh: 55 },
-  { name: 'Fancher & Trent', admin1: 'Spokane Valley · Trent Ave', area: 'Spokane Valley', lat: 47.6790, lon: -117.3320, kmh: 45 },
-].map((p) => ({ ...p, country: 'United States', cc: 'US', tz: 'America/Los_Angeles' }));
-const DEFAULT_ROUTE = [PLACE_BY_NAME('Plummer'), ...ROUTE_POINTS];
-let route = LS.get('wx.route2', null) || DEFAULT_ROUTE;
+// The route starts empty. Stops you add are saved only on this device (localStorage).
+let route = LS.get('wx.route2', null) || [];
 const routeUI = { depart: 0, reversed: false };
 let routeData = null; // { ts, key, stops: [{ elevation, tz, models: { id: [rec] } }] }
 let routeLoading = false;
@@ -2039,6 +2030,14 @@ function stopReport(stop, t) {
 const LEVEL_RANK = { good: 0, warn: 1, serious: 2, critical: 3 };
 const LEVEL_COLOR = { good: 'var(--good)', warn: 'var(--warn)', serious: 'var(--serious)', critical: 'var(--critical)' };
 
+function routeSetupHTML() {
+  const msg = route.length === 1
+    ? `Your drive starts at <b>${esc(route[0].name)}</b>. Add at least one more stop to see conditions along the way.`
+    : 'Add the towns along a drive you make often. Ensemble will check the weather at each stop for the time you’d reach it.';
+  return `<div class="card"><div class="card__title">${ico('route')}Plan a drive</div>
+    <p class="muted" style="font-size:14.5px;line-height:1.45;margin-bottom:12px">${msg}</p>
+    <button class="btn btn--ghost" style="max-width:none" data-action="route-edit">${route.length ? 'Edit stops' : 'Add stops'}</button></div>`;
+}
 function routeHTML() {
   if (route.length < 2) return '';
   const stops = routeUI.reversed ? [...route].reverse() : route;
@@ -2090,44 +2089,80 @@ function routeHTML() {
     ? `<p class="route__sum" style="border-color:${LEVEL_COLOR[worst.rep.level]}"><b>${esc(worst.rep.label)}</b> near ${esc(worst.p.name)} around ${clock(worst.t)} — ${esc(worst.rep.detail)}.</p>`
     : `<p class="route__sum" style="border-color:var(--good)"><b>No weather problems expected</b> along the drive at that time.</p>`;
   return `<div class="card route">${head}${summary}${rows.join('')}
-    <p class="hint" style="margin:8px 0 0">≈ ${totalMin} min drive. Each stop is checked at about the time you’d reach it. Plummer through Mica sits 400–700 ft higher than the Valley, so snow often sticks there first. Dots are the models (filled = shows precipitation). Road surface can be icier than the air suggests — check <a href="https://511.idaho.gov/" target="_blank" rel="noopener" style="color:#64b5ff">Idaho 511</a> and <a href="https://wsdot.com/travel/real-time/map/" target="_blank" rel="noopener" style="color:#64b5ff">WSDOT</a> before you go.</p></div>`;
+    <p class="hint" style="margin:8px 0 0">≈ ${totalMin} min drive. Each stop is checked at about the time you’d reach it. Dots are the models (filled = shows precipitation). Road surface can be icier than the air suggests — check <a href="https://511.idaho.gov/" target="_blank" rel="noopener" style="color:#64b5ff">Idaho 511</a> and <a href="https://wsdot.com/travel/real-time/map/" target="_blank" rel="noopener" style="color:#64b5ff">WSDOT</a> before you go.</p></div>`;
 }
 
 function renderRouteSheet() {
-  const inRoute = (p) => route.some((r) => Math.abs(r.lat - p.lat) < 1e-3 && Math.abs(r.lon - p.lon) < 1e-3);
-  const candidates = [...ROUTE_POINTS, ...QUICK, ...state.places].filter((p, i, a) => !inRoute(p) && a.findIndex((q) => Math.abs(q.lat - p.lat) < 1e-3 && Math.abs(q.lon - p.lon) < 1e-3) === i);
+  const near = (a, b) => Math.abs(a.lat - b.lat) < 1e-3 && Math.abs(a.lon - b.lon) < 1e-3;
+  const inRoute = (p) => route.some((r) => near(r, p));
+  const candidates = [...state.places, ...QUICK].filter((p, i, a) => !inRoute(p) && a.findIndex((q) => near(q, p)) === i);
   const btn = (act, i, label, svgPath, dis) => `<button class="list-item__del" data-action="${act}" data-i="${i}" aria-label="${label}" ${dis ? 'disabled style="opacity:.25"' : ''}><svg viewBox="0 0 24 24" width="18" height="18"><path d="${svgPath}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
-  $('#routeBody').innerHTML = `
-    <h3 class="sheet__label" style="margin-top:4px">Stops, in driving order</h3>
-    <div class="list">${route.map((p, i) => `<div class="list-item"><div class="list-item__main"><div class="list-item__name">${i + 1}. ${esc(p.name)}</div><div class="list-item__sub">${esc(p.admin1 || '')}</div></div>
-      ${btn('route-up', i, 'Move up', 'M6 15l6-6 6 6', i === 0)}${btn('route-down', i, 'Move down', 'M6 9l6 6 6-6', i === route.length - 1)}${btn('route-del', i, 'Remove', 'M6 6l12 12M18 6L6 18', route.length <= 2)}</div>`).join('')}</div>
-    <div style="display:flex;gap:8px;margin-top:12px"><button class="btn btn--ghost" style="max-width:none" data-action="route-reset">Reset to Plummer → Spokane Valley</button></div>
-    <h3 class="sheet__label">Add a stop</h3>
-    <div class="list">${candidates.map((p) => `<button class="list-item" data-action="route-add" data-lat="${p.lat}" data-lon="${p.lon}"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc(p.admin1 || '')}</div></div><span style="color:#64b5ff;font-size:24px;font-weight:300">+</span></button>`).join('')}</div>
-    <p class="hint">New stops go at the end; use the arrows to put them in order. To add somewhere not listed, search for it first. It then shows up here under your saved places.</p>`;
+  $('#routeStops').innerHTML = route.length
+    ? `<div class="list">${route.map((p, i) => `<div class="list-item"><div class="list-item__main"><div class="list-item__name">${i + 1}. ${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div>
+      ${btn('route-up', i, 'Move up', 'M6 15l6-6 6 6', i === 0)}${btn('route-down', i, 'Move down', 'M6 9l6 6 6-6', i === route.length - 1)}${btn('route-del', i, 'Remove', 'M6 6l12 12M18 6L6 18', false)}</div>`).join('')}</div>
+      <button class="link-btn" style="font-size:15px;margin-top:6px" data-action="route-clear">Clear all stops</button>`
+    : '<div class="empty">No stops yet. Search below or tap a place to add your starting point.</div>';
+  $('#routeCands').innerHTML = candidates.map((p) => `<button class="list-item" data-action="route-add" data-lat="${p.lat}" data-lon="${p.lon}"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div><span class="plus">+</span></button>`).join('');
+}
+let routeResults = [], routeSearchSeq = 0, routeSearchTimer = null;
+async function routeSearch(qRaw) {
+  const q = qRaw.trim(), box = $('#routeResults');
+  if (q.length < 2) { box.innerHTML = ''; routeResults = []; return; }
+  const coord = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
+  if (coord) {
+    routeResults = [{ name: `${(+coord[1]).toFixed(4)}, ${(+coord[2]).toFixed(4)}`, admin1: 'Coordinates', country: '', cc: '', lat: +coord[1], lon: +coord[2], tz: null }];
+  } else {
+    const parts = q.split(',').map((x) => x.trim()).filter(Boolean);
+    const seq = ++routeSearchSeq;
+    box.innerHTML = '<div class="empty">Searching…</div>';
+    try {
+      const j = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(parts[0])}&count=30&language=en&format=json`);
+      if (seq !== routeSearchSeq) return;
+      let res = j.results || [];
+      const quals = parts.slice(1);
+      if (quals.length) {
+        const scored = res.map((r) => ({ r, s: quals.filter((qq) => qualifierMatches(qq, r)).length }));
+        const best = Math.max(0, ...scored.map((x) => x.s));
+        if (best > 0) res = scored.filter((x) => x.s === best).map((x) => x.r);
+      }
+      routeResults = res.slice(0, 8).map((r) => ({ name: r.name, admin1: r.admin1 || '', country: r.country || '', cc: r.country_code || '', lat: r.latitude, lon: r.longitude, tz: r.timezone || null }));
+    } catch (e) {
+      if (seq === routeSearchSeq) box.innerHTML = `<div class="empty">Search failed: ${esc(e.message)}</div>`;
+      return;
+    }
+  }
+  box.innerHTML = routeResults.length
+    ? routeResults.map((p, i) => `<button class="list-item" data-action="route-add-res" data-i="${i}"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div><span class="plus">+</span></button>`).join('')
+    : '<div class="empty">No matches. Try “Town, State”.</div>';
 }
 function routeAction(a, el) {
   const i = +el.dataset.i;
   switch (a) {
     case 'route-depart': routeUI.depart = el.dataset.v === 'am' ? 'am' : +el.dataset.v; render(); return true;
     case 'route-flip': routeUI.reversed = !routeUI.reversed; render(); return true;
-    case 'route-edit': renderRouteSheet(); openSheet('#sheetRoute'); return true;
+    case 'route-edit': $('#routeSearch').value = ''; $('#routeResults').innerHTML = ''; renderRouteSheet(); openSheet('#sheetRoute'); return true;
     case 'route-go': choosePlace({ ...route[i] }); return true;
     case 'route-up': if (i > 0) { [route[i - 1], route[i]] = [route[i], route[i - 1]]; saveRoute(); renderRouteSheet(); } return true;
     case 'route-down': if (i < route.length - 1) { [route[i + 1], route[i]] = [route[i], route[i + 1]]; saveRoute(); renderRouteSheet(); } return true;
-    case 'route-del': if (route.length > 2) { route.splice(i, 1); saveRoute(); renderRouteSheet(); } return true;
-    case 'route-reset': route = DEFAULT_ROUTE.map((p) => ({ ...p })); saveRoute(); renderRouteSheet(); return true;
+    case 'route-del': route.splice(i, 1); saveRoute(); renderRouteSheet(); return true;
+    case 'route-clear': if (confirm('Remove all stops from your route?')) { route = []; saveRoute(); renderRouteSheet(); } return true;
+    case 'route-add-res': {
+      const p = routeResults[i];
+      if (p) { route.push({ ...p }); saveRoute(); renderRouteSheet(); $('#routeSearch').value = ''; $('#routeResults').innerHTML = ''; routeResults = []; }
+      return true;
+    }
     case 'route-add': {
       const lat = +el.dataset.lat, lon = +el.dataset.lon;
-      const p = [...ROUTE_POINTS, ...QUICK, ...state.places].find((q) => Math.abs(q.lat - lat) < 1e-6 && Math.abs(q.lon - lon) < 1e-6);
-      if (p) { route.push({ ...p }); saveRoute(); renderRouteSheet(); }
+      const p = [...state.places, ...QUICK].find((q) => Math.abs(q.lat - lat) < 1e-6 && Math.abs(q.lon - lon) < 1e-6);
+      if (p) { route.push({ name: p.name, admin1: p.admin1, country: p.country, cc: p.cc, lat: p.lat, lon: p.lon, tz: p.tz }); saveRoute(); renderRouteSheet(); }
       return true;
     }
     default: return false;
   }
 }
+$('#routeSearch').addEventListener('input', (e) => { clearTimeout(routeSearchTimer); routeSearchTimer = setTimeout(() => routeSearch(e.target.value), 280); });
 // reload the route after editing
-new MutationObserver(() => { if ($('#sheetRoute').hidden && !routeData) loadRoute(true); })
+new MutationObserver(() => { if ($('#sheetRoute').hidden && !routeData) { if (route.length >= 2) loadRoute(true); else render(); } })
   .observe($('#sheetRoute'), { attributes: true, attributeFilter: ['hidden'] });
 
 /* ------------------------------------------------------------------ boot */

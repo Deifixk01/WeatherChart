@@ -442,3 +442,6 @@ table.heat tr.cons td { box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.35); }
 .stop__wx { text-align: right; display: grid; justify-items: end; }
 .stop__wx .wx { width: 32px; height: 32px; }
 .stop__temp { font-size: 20px; font-weight: 500; }
+
+.plus { color: #64b5ff; font-size: 24px; font-weight: 300; }
+#routeBody .search { margin-bottom: 4px; }
