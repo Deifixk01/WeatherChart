@@ -128,6 +128,34 @@
     </div>
   </section>
 
+  <section id="sheetMap" class="sheet sheet--map" role="dialog" aria-modal="true" aria-label="Weather map" hidden>
+    <div class="sheet__grabber"></div>
+    <div class="sheet__head">
+      <div class="seg" id="mapModeSeg" style="flex:1"></div>
+      <button class="link-btn" data-action="close-sheet">Done</button>
+    </div>
+    <div class="mapwrap">
+      <div id="mapFull" class="map map--full"></div>
+      <div class="map-tools">
+        <button class="map-btn" data-action="map-zoom" data-v="1" aria-label="Zoom in">+</button>
+        <button class="map-btn" data-action="map-zoom" data-v="-1" aria-label="Zoom out">−</button>
+        <button class="map-btn" data-action="map-center" aria-label="Center on location"><svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><circle cx="12" cy="12" r="3.5" fill="currentColor"/><circle cx="12" cy="12" r="8" fill="none" stroke="currentColor" stroke-width="2"/></svg></button>
+      </div>
+      <button id="mapHere" class="map-here" data-action="map-here" hidden>Load forecast for this area</button>
+      <div id="mapNote" class="map-note"></div>
+    </div>
+    <div class="map-panel">
+      <div id="mapModels" class="chips" hidden></div>
+      <div class="map-time">
+        <button id="mapPlay" class="map-play" data-action="map-play" aria-label="Play or pause"></button>
+        <input id="mapSlider" type="range" min="0" max="5" step="1" value="5" aria-label="Time">
+        <span id="mapTime" class="map-time__lab"></span>
+      </div>
+      <div class="map-legend" id="mapLegend"></div>
+      <button id="mapBase" class="link-btn" data-action="map-base" style="font-size:13px;min-height:30px;justify-self:start"></button>
+    </div>
+  </section>
+
   <div id="toast" class="toast" role="status" aria-live="polite"></div>
 
   <script src="app.js"></script>

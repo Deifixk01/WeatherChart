@@ -1,6 +1,6 @@
 // Ensemble Weather service worker: caches the app shell so it opens instantly
 // and works offline (showing the last forecast). Weather data is always fetched live.
-const CACHE = 'ensemble-v6';
+const CACHE = 'ensemble-v7';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'manifest.webmanifest', 'icon-180.png', 'icon-192.png', 'icon-512.png'];
 
 self.addEventListener('install', (e) => {

@@ -907,12 +907,13 @@ function render() {
 
   app.innerHTML = [
     heroHTML(M),
+    hourlyHTML(M),
     dailyHTML(M),
     alertsHTML(),
+    mapCardHTML(),
     route.length >= 2 ? routeHTML() : '',
     snowHTML(M),
     nowcastHTML(M),
-    hourlyHTML(M),
     compareHTML(M),
     gridHTML(M),
     afdHTML(),
@@ -925,6 +926,7 @@ function render() {
   $('#topTemp').textContent = cur && isNum(cur.temp) ? fT(cur.temp) : '';
   $$('[data-keep-scroll]', app).forEach((el) => { if (scrolls[el.dataset.keepScroll] != null) el.scrollLeft = scrolls[el.dataset.keepScroll]; });
   drawMainChart();
+  mountInlineMap();
   if (state.ui.daySheet && !$('#sheetDay').hidden) renderDaySheet(state.ui.daySheet);
 }
 
@@ -1673,6 +1675,7 @@ function ico(n) {
     layers: '<path d="M12 3l9 5-9 5-9-5z"/><path d="M3 13l9 5 9-5"/>',
     text: '<path d="M4 6h16M4 11h16M4 16h10"/>',
     mountain: '<path d="M2.5 19.5l7-12 4 6.5 2.5-3.5 5.5 9z"/>',
+    map: '<path d="M9 4L3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>',
     route: '<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5"/>',
     snow: '<path d="M12 2.5v19M3.8 7.2l16.4 9.6M3.8 16.8l16.4-9.6M9.5 4l2.5 2 2.5-2M9.5 20l2.5-2 2.5 2"/>',
   }[n] || '';
@@ -1834,6 +1837,7 @@ document.addEventListener('click', (e) => {
   if (!el) return;
   const a = el.dataset.action, v = el.dataset.v;
   if (a.startsWith('route-') && routeAction(a, el)) return;
+  if (a.startsWith('map-') && mapAction(a, el)) return;
   switch (a) {
     case 'open-search': openSheet('#sheetSearch'); renderSaved(); renderQuick(); setTimeout(() => $('#searchInput').focus(), 350); break;
     case 'open-settings': renderSettings(); openSheet('#sheetSettings'); break;
@@ -2164,6 +2168,421 @@ $('#routeSearch').addEventListener('input', (e) => { clearTimeout(routeSearchTim
 // reload the route after editing
 new MutationObserver(() => { if ($('#sheetRoute').hidden && !routeData) { if (route.length >= 2) loadRoute(true); else render(); } })
   .observe($('#sheetRoute'), { attributes: true, attributeFilter: ['hidden'] });
+
+/* -------------------------------------------------------------------- map
+   A small built-in map (no outside library): USGS topo base, NWS NEXRAD
+   radar via Iowa Environmental Mesonet, and each model's forecast
+   precipitation drawn from an Open-Meteo grid of points.                  */
+const TILE = 256;
+const MAP_MODELS = [['gfs', 'gfs_seamless'], ['ecmwf', 'ecmwf_ifs025'], ['icon', 'icon_seamless'], ['gem', 'gem_seamless'], ['nbm', 'ncep_nbm_conus'], ['ukmo', 'ukmo_seamless']];
+const RADAR_FRAMES = [50, 40, 30, 20, 10, 0]; // minutes ago
+const mapUI = { mode: 'radar', frame: RADAR_FRAMES.length - 1, hour: 0, model: 'gfs', playing: false, base: 'dark', zoom: 8 };
+const fcCache = {}; // key -> grid data
+let fcLoading = null;
+
+function mproject(lat, lon, z) {
+  const s = TILE * 2 ** z, sin = Math.sin((clamp(lat, -85, 85) * Math.PI) / 180);
+  return { x: ((lon + 180) / 360) * s, y: (0.5 - Math.log((1 + sin) / (1 - sin)) / (4 * Math.PI)) * s };
+}
+function munproject(x, y, z) {
+  const s = TILE * 2 ** z, n = Math.PI - (2 * Math.PI * y) / s;
+  return { lat: (180 / Math.PI) * Math.atan(0.5 * (Math.exp(n) - Math.exp(-n))), lon: (x / s) * 360 - 180 };
+}
+const radarBucket = () => Math.floor(Date.now() / 300000);
+function radarURL(min, z, x, y, alt) {
+  const name = alt ? (min ? `nexrad-n0q-900913-m${String(min).padStart(2, '0')}m` : 'nexrad-n0q-900913') : (min ? `nexrad-n0q-m${String(min).padStart(2, '0')}m` : 'nexrad-n0q');
+  return `https://mesonet.agron.iastate.edu/cache/tile.py/1.0.0/${name}/${z}/${x}/${y}.png?v=${radarBucket()}`;
+}
+const baseURL = (z, x, y) => `https://basemap.nationalmap.gov/arcgis/rest/services/USGSTopo/MapServer/tile/${z}/${y}/${x}`;
+
+class MapView {
+  constructor(el, { lat, lon, zoom = 8, interactive = false } = {}) {
+    this.el = el; this.z = zoom; this.minZ = 4; this.maxZ = 11;
+    this.center = { lat, lon }; this.interactive = interactive;
+    el.classList.add('map');
+    el.innerHTML = `<div class="map__inner"><div class="map__base"></div><div class="map__frames"></div><canvas class="map__fc"></canvas><svg class="map__ov"></svg></div>`;
+    this.inner = el.querySelector('.map__inner');
+    this.baseEl = el.querySelector('.map__base');
+    this.framesEl = el.querySelector('.map__frames');
+    this.canvas = el.querySelector('.map__fc');
+    this.ov = el.querySelector('.map__ov');
+    this.baseTiles = new Map();
+    this.frames = RADAR_FRAMES.map((min) => { const d = document.createElement('div'); d.className = 'map__frame'; this.framesEl.appendChild(d); return { min, el: d, tiles: new Map() }; });
+    this.fcImage = null; this.fcBox = null;
+    this.points = []; this.line = [];
+    this.raf = 0;
+    if (interactive) this.bind();
+    if (window.ResizeObserver) { this.ro = new ResizeObserver(() => this.draw()); this.ro.observe(el); }
+  }
+  destroy() { this.ro && this.ro.disconnect(); this.el.innerHTML = ''; }
+  view() {
+    const W = this.el.clientWidth || 320, H = this.el.clientHeight || 240;
+    const c = mproject(this.center.lat, this.center.lon, this.z);
+    return { W, H, left: c.x - W / 2, top: c.y - H / 2 };
+  }
+  sync(container, store, urlFn, v, altFn) {
+    const n = 2 ** this.z;
+    const x0 = Math.floor(v.left / TILE), x1 = Math.floor((v.left + v.W) / TILE);
+    const y0 = Math.max(0, Math.floor(v.top / TILE)), y1 = Math.min(n - 1, Math.floor((v.top + v.H) / TILE));
+    const keep = new Set();
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const xx = ((x % n) + n) % n, key = `${this.z}/${x}/${y}`;
+      keep.add(key);
+      let img = store.get(key);
+      if (!img) {
+        img = new Image(); img.className = 'tile'; img.alt = ''; img.decoding = 'async'; img.draggable = false;
+        img.onerror = () => {
+          if (altFn && !img.dataset.alt) { img.dataset.alt = '1'; img.src = altFn(this.z, xx, y); }
+          else img.style.visibility = 'hidden';
+        };
+        img.src = urlFn(this.z, xx, y);
+        store.set(key, img); container.appendChild(img);
+      }
+      img.style.transform = `translate(${Math.round(x * TILE - v.left)}px,${Math.round(y * TILE - v.top)}px)`;
+    }
+    for (const [k, img] of store) if (!keep.has(k)) { img.remove(); store.delete(k); }
+  }
+  draw() {
+    const v = this.view();
+    const mode = this.interactive ? mapUI.mode : this.mode || 'radar';
+    const frame = this.interactive ? mapUI.frame : this.frames.length - 1;
+    this.el.dataset.base = this.interactive ? mapUI.base : 'dark';
+    this.sync(this.baseEl, this.baseTiles, baseURL, v);
+    const radar = mode === 'radar';
+    this.framesEl.style.display = radar ? '' : 'none';
+    if (radar) {
+      // the shown frame gets drawn; the others load in the background for smooth playback
+      this.frames.forEach((f, i) => {
+        const showing = i === frame;
+        if (showing || this.interactive || i === this.frames.length - 1) this.sync(f.el, f.tiles, (z, x, y) => radarURL(f.min, z, x, y), v, (z, x, y) => radarURL(f.min, z, x, y, true));
+        f.el.style.opacity = showing ? 1 : 0;
+      });
+    }
+    this.drawForecast(v, mode);
+    this.drawOverlay(v);
+  }
+  schedule() { if (!this.raf) this.raf = requestAnimationFrame(() => { this.raf = 0; this.draw(); }); }
+  setForecastImage(img, box) { this.fcImage = img; this.fcBox = box; this.schedule(); }
+  drawForecast(v, mode) {
+    const c = this.canvas, dpr = window.devicePixelRatio || 1;
+    if (c.width !== Math.round(v.W * dpr) || c.height !== Math.round(v.H * dpr)) { c.width = Math.round(v.W * dpr); c.height = Math.round(v.H * dpr); c.style.width = v.W + 'px'; c.style.height = v.H + 'px'; }
+    const ctx = c.getContext('2d');
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, v.W, v.H);
+    if (mode !== 'fc' || !this.fcImage || !this.fcBox) return;
+    const a = mproject(this.fcBox.n, this.fcBox.w, this.z), b = mproject(this.fcBox.s, this.fcBox.e, this.z);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    const x0 = a.x - v.left, y0 = a.y - v.top, w = b.x - a.x, h = b.y - a.y;
+    ctx.drawImage(this.fcImage, x0, y0, w, h);
+    // soften the edges of the forecast area so it doesn't end in a hard box
+    ctx.globalCompositeOperation = 'destination-in';
+    const fx = ctx.createLinearGradient(x0, 0, x0 + w, 0);
+    fx.addColorStop(0, 'rgba(0,0,0,0)'); fx.addColorStop(0.1, 'rgba(0,0,0,1)'); fx.addColorStop(0.9, 'rgba(0,0,0,1)'); fx.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = fx; ctx.fillRect(0, 0, v.W, v.H);
+    const fy = ctx.createLinearGradient(0, y0, 0, y0 + h);
+    fy.addColorStop(0, 'rgba(0,0,0,0)'); fy.addColorStop(0.1, 'rgba(0,0,0,1)'); fy.addColorStop(0.9, 'rgba(0,0,0,1)'); fy.addColorStop(1, 'rgba(0,0,0,0)');
+    ctx.fillStyle = fy; ctx.fillRect(0, 0, v.W, v.H);
+    ctx.globalCompositeOperation = 'source-over';
+  }
+  drawOverlay(v) {
+    const P = (p) => { const q = mproject(p.lat, p.lon, this.z); return [q.x - v.left, q.y - v.top]; };
+    let s = '';
+    if (this.line.length > 1) {
+      const pts = this.line.map(P).map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+      s += `<polyline points="${pts}" fill="none" stroke="rgba(0,0,0,.55)" stroke-width="6" stroke-linejoin="round" stroke-linecap="round"/><polyline points="${pts}" fill="none" stroke="#fff" stroke-width="2.5" stroke-dasharray="7 5" stroke-linejoin="round" stroke-linecap="round"/>`;
+    }
+    this.points.forEach((p) => {
+      const [x, y] = P(p);
+      if (x < -40 || y < -40 || x > v.W + 40 || y > v.H + 40) return;
+      const big = p.main;
+      s += `<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${big ? 7 : 4.5}" fill="${big ? '#fff' : '#ffd43b'}" stroke="rgba(10,18,34,.9)" stroke-width="2.5"/>`;
+      if (p.label) s += `<text x="${(x + (big ? 11 : 8)).toFixed(1)}" y="${(y + 4).toFixed(1)}" class="map__label${big ? ' is-main' : ''}">${esc(p.label)}</text>`;
+    });
+    this.ov.setAttribute('viewBox', `0 0 ${v.W} ${v.H}`);
+    this.ov.innerHTML = s;
+  }
+  setZoom(z) {
+    const nz = clamp(Math.round(z), this.minZ, this.maxZ);
+    if (nz === this.z) return;
+    this.z = nz; mapUI.zoom = nz;
+    // drop all tiles for the old zoom level
+    this.baseTiles.forEach((i) => i.remove()); this.baseTiles.clear();
+    this.frames.forEach((f) => { f.tiles.forEach((i) => i.remove()); f.tiles.clear(); });
+    this.draw();
+    this.onChange && this.onChange();
+  }
+  bind() {
+    const el = this.el, ptrs = new Map();
+    let pinch = null, lastTap = 0;
+    el.style.touchAction = 'none';
+    el.addEventListener('pointerdown', (e) => {
+      el.setPointerCapture(e.pointerId);
+      ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (ptrs.size === 2) {
+        const [a, b] = [...ptrs.values()];
+        pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y), r: 1 };
+      } else if (ptrs.size === 1) {
+        const now = Date.now();
+        if (now - lastTap < 300) this.setZoom(this.z + 1);
+        lastTap = now;
+      }
+    });
+    el.addEventListener('pointermove', (e) => {
+      const p = ptrs.get(e.pointerId); if (!p) return;
+      if (ptrs.size === 1) {
+        const c = mproject(this.center.lat, this.center.lon, this.z);
+        this.center = munproject(c.x - (e.clientX - p.x), c.y - (e.clientY - p.y), this.z);
+        this.center.lat = clamp(this.center.lat, -80, 80);
+        p.x = e.clientX; p.y = e.clientY;
+        this.schedule();
+        this.onChange && this.onChange();
+      } else if (ptrs.size === 2 && pinch) {
+        p.x = e.clientX; p.y = e.clientY;
+        const [a, b] = [...ptrs.values()];
+        pinch.r = Math.hypot(a.x - b.x, a.y - b.y) / (pinch.d0 || 1);
+        this.inner.style.transform = `scale(${pinch.r})`;
+      }
+    });
+    const end = (e) => {
+      ptrs.delete(e.pointerId);
+      if (pinch && ptrs.size < 2) {
+        const dz = Math.round(Math.log2(pinch.r));
+        this.inner.style.transform = '';
+        pinch = null;
+        if (dz) this.setZoom(this.z + dz);
+      }
+    };
+    el.addEventListener('pointerup', end);
+    el.addEventListener('pointercancel', end);
+    el.addEventListener('wheel', (e) => { e.preventDefault(); if (Math.abs(e.deltaY) > 4) this.setZoom(this.z + (e.deltaY < 0 ? 1 : -1)); }, { passive: false });
+  }
+}
+
+/* ---------- forecast grid (Open-Meteo, many points in one request) */
+function fcGridFor(lat, lon) {
+  const cols = 11, rows = 13, dLon = 0.32, dLat = 0.22;
+  const lat0 = Math.round(lat * 10) / 10, lon0 = Math.round(lon * 10) / 10;
+  const lats = [], lons = [];
+  for (let r = 0; r < rows; r++) for (let c = 0; c < cols; c++) {
+    lats.push(+(lat0 + ((rows - 1) / 2 - r) * dLat).toFixed(3));
+    lons.push(+(lon0 + (c - (cols - 1) / 2) * dLon).toFixed(3));
+  }
+  return { cols, rows, dLat, dLon, lat0, lon0, lats, lons, key: `${lat0},${lon0}`,
+    box: { n: lat0 + ((rows - 1) / 2 + 0.5) * dLat, s: lat0 - ((rows - 1) / 2 + 0.5) * dLat, w: lon0 - ((cols - 1) / 2 + 0.5) * dLon, e: lon0 + ((cols - 1) / 2 + 0.5) * dLon } };
+}
+async function loadForecastGrid(grid, modelId) {
+  const k = `${modelId}|${grid.key}`;
+  if (fcCache[k] && Date.now() - fcCache[k].ts < HOUR) return fcCache[k];
+  const model = MAP_MODELS.find((m) => m[0] === modelId)[1];
+  const url = `https://api.open-meteo.com/v1/forecast?latitude=${grid.lats.join(',')}&longitude=${grid.lons.join(',')}&models=${model}&hourly=precipitation,snowfall&timezone=auto&timeformat=unixtime&forecast_days=3`;
+  const j = await getJSON(url, { retries: 1, timeout: 25000 });
+  const arr = Array.isArray(j) ? j : [j];
+  const now = Date.now();
+  const times = (arr[0].hourly.time || []).map((t) => t * 1000);
+  const start = Math.max(0, times.findIndex((t) => t >= now - HOUR + 1));
+  const T = times.slice(start, start + 48);
+  const P = arr.map((o) => (o.hourly.precipitation || []).slice(start, start + 48));
+  const S = arr.map((o) => (o.hourly.snowfall || []).slice(start, start + 48));
+  const has = P.some((row) => row.some(isNum));
+  return (fcCache[k] = { grid, times: T, P, S, has, ts: Date.now() });
+}
+function forecastImage(d, h) {
+  const { cols, rows } = d.grid;
+  const off = document.createElement('canvas'); off.width = cols; off.height = rows;
+  const ctx = off.getContext('2d'), img = ctx.createImageData(cols, rows);
+  let maxP = 0;
+  for (let i = 0; i < cols * rows; i++) {
+    const p = d.P[i]?.[h], s = d.S[i]?.[h];
+    const o = i * 4;
+    if (!isNum(p) || p < 0.05) { img.data[o + 3] = 0; continue; }
+    maxP = Math.max(maxP, p);
+    const k = clamp(Math.log10(p / 0.05) / Math.log10(8 / 0.05), 0, 1);
+    const snow = isNum(s) && s * 1.43 >= p * 0.5;
+    const from = snow ? [205, 190, 255] : [110, 185, 255], to = snow ? [150, 90, 235] : [25, 85, 225];
+    for (let c = 0; c < 3; c++) img.data[o + c] = Math.round(from[c] + (to[c] - from[c]) * k);
+    img.data[o + 3] = Math.round((0.35 + 0.55 * k) * 255);
+  }
+  ctx.putImageData(img, 0, 0);
+  return { canvas: off, maxP };
+}
+
+/* ---------- inline card + full-screen sheet */
+let mapInline = null, mapFull = null, mapTimer = null, inlineEl = null, inlineKey = '';
+const radarOK = () => state.place && (!state.place.cc || isUS(state.place)) && state.place.lat > 20 && state.place.lat < 52 && state.place.lon < -60 && state.place.lon > -130;
+function mapCardHTML() {
+  if (!state.place) return '';
+  const radar = radarOK();
+  return `<div class="card map-card"><div class="card__title">${ico('map')}${radar ? 'Radar' : 'Precipitation forecast'}<span class="spacer"><button class="link-btn" style="font-size:13px;min-height:0" data-action="map-open">Full screen ›</button></span></div>
+    <div id="mapSlot" class="map map--inline"></div>
+    <div class="map-legend">${radar ? radarLegend() : fcLegend()}<span class="faint small" style="margin-left:auto">${radar ? 'Latest NWS radar' : 'GFS, next hour'} · tap to explore</span></div></div>`;
+}
+function radarLegend() { return '<span class="lg lg--radar"></span><span class="faint small">light → heavy</span>'; }
+function fcLegend() { return '<span class="lg lg--rain"></span><span class="faint small">rain</span><span class="lg lg--snow"></span><span class="faint small">snow</span>'; }
+
+function mapPoints(mainPlace) {
+  const pts = [];
+  if (route.length >= 2) route.forEach((p) => pts.push({ lat: p.lat, lon: p.lon, label: p.name }));
+  if (mainPlace) pts.push({ lat: mainPlace.lat, lon: mainPlace.lon, label: mainPlace.name, main: true });
+  return pts;
+}
+// The small map keeps one DOM element across page re-renders so it doesn't flicker or reload tiles.
+async function mountInlineMap() {
+  const slot = $('#mapSlot');
+  if (!slot || !state.place) return;
+  if (!inlineEl) {
+    inlineEl = document.createElement('div');
+    inlineEl.className = 'map map--inline';
+    inlineEl.dataset.action = 'map-open';
+    inlineEl.setAttribute('role', 'button');
+    inlineEl.setAttribute('aria-label', 'Open the map full screen');
+  }
+  slot.replaceWith(inlineEl);
+  const radar = radarOK();
+  const key = `${c4(state.place.lat)},${c4(state.place.lon)}|${routeKey()}|${radar}|${radarBucket()}`;
+  if (key === inlineKey && mapInline) { mapInline.draw(); return; }
+  inlineKey = key;
+  if (mapInline && mapInline.ro) mapInline.ro.disconnect();
+  mapInline = new MapView(inlineEl, { lat: state.place.lat, lon: state.place.lon, zoom: 7 });
+  mapInline.mode = radar ? 'radar' : 'fc';
+  mapInline.points = mapPoints(state.place);
+  mapInline.line = route.length >= 2 ? route : [];
+  mapInline.draw();
+  if (!radar) {
+    try {
+      const grid = fcGridFor(state.place.lat, state.place.lon);
+      const d = await loadForecastGrid(grid, 'gfs');
+      if (inlineKey === key && d.has) mapInline.setForecastImage(forecastImage(d, Math.min(1, d.times.length - 1)).canvas, grid.box);
+    } catch { /* base map only */ }
+  }
+}
+
+function openMap() {
+  if (!state.place) return;
+  if (!radarOK() && mapUI.mode === 'radar') mapUI.mode = 'fc';
+  openSheet('#sheetMap');
+  requestAnimationFrame(() => {
+    const el = $('#mapFull');
+    if (!mapFull) {
+      mapFull = new MapView(el, { lat: state.place.lat, lon: state.place.lon, zoom: mapUI.zoom, interactive: true });
+      mapFull.onChange = () => maybeOfferReload();
+    } else {
+      mapFull.center = { lat: state.place.lat, lon: state.place.lon };
+    }
+    const pk = `${c4(state.place.lat)},${c4(state.place.lon)}`;
+    if (mapFull.placeKey !== pk) { fcGrid = null; mapFull.placeKey = pk; $('#mapHere').hidden = true; }
+    mapFull.points = mapPoints(state.place);
+    mapFull.line = route.length >= 2 ? route : [];
+    mapFull.minZ = mapUI.mode === 'fc' ? 7 : 4;
+    if (mapFull.z < mapFull.minZ) mapFull.z = mapFull.minZ;
+    renderMapControls();
+    mapFull.draw();
+    if (mapUI.mode === 'fc') refreshForecastLayer();
+    else startPlay();
+  });
+}
+
+function renderMapControls() {
+  const radar = mapUI.mode === 'radar';
+  const okRadar = radarOK();
+  $('#mapModeSeg').innerHTML = `<button class="${radar ? 'is-on' : ''}" data-action="map-mode" data-v="radar" ${okRadar ? '' : 'disabled style="opacity:.4"'}>Radar</button><button class="${!radar ? 'is-on' : ''}" data-action="map-mode" data-v="fc">Model forecast</button>`;
+  $('#mapModels').hidden = radar;
+  $('#mapModels').innerHTML = MAP_MODELS.map(([id]) => { const s = SRC[id]; return `<button class="chip${mapUI.model === id ? ' is-focus' : ''}" data-action="map-model" data-v="${id}"><span class="swatch${s.dash ? ' swatch--dash' : ''}" style="background:${s.color};color:${s.color}"></span>${esc(s.name)}</button>`; }).join('');
+  const slider = $('#mapSlider');
+  if (radar) { slider.max = RADAR_FRAMES.length - 1; slider.value = mapUI.frame; }
+  else { slider.max = 47; slider.value = mapUI.hour; }
+  $('#mapPlay').innerHTML = mapUI.playing ? '<svg viewBox="0 0 24 24" width="20" height="20"><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/></svg>' : '<svg viewBox="0 0 24 24" width="20" height="20"><path d="M7 5l12 7-12 7z" fill="currentColor"/></svg>';
+  $('#mapBase').textContent = mapUI.base === 'dark' ? 'Topo map' : 'Dark map';
+  $('#mapLegend').innerHTML = radar
+    ? `${radarLegend()}<span class="faint small" style="margin-left:auto">NWS NEXRAD via Iowa Environmental Mesonet</span>`
+    : `${fcLegend()}<span class="faint small" style="margin-left:auto">Open-Meteo · ${esc(SRC[mapUI.model].full)}</span>`;
+  updateTimeLabel();
+}
+function updateTimeLabel() {
+  const lab = $('#mapTime');
+  if (mapUI.mode === 'radar') {
+    const m = RADAR_FRAMES[mapUI.frame];
+    lab.textContent = m === 0 ? 'Latest' : `${m} min ago`;
+  } else {
+    const d = currentFC();
+    const t = d && d.times[mapUI.hour];
+    lab.textContent = t ? `${mapUI.hour === 0 ? 'Now · ' : ''}${dayShort(dateKey(t))} ${hourLabel(t)}` : (fcLoading ? 'Loading…' : '—');
+  }
+}
+let fcGrid = null;
+function currentFC() { return fcGrid ? fcCache[`${mapUI.model}|${fcGrid.key}`] : null; }
+async function refreshForecastLayer() {
+  if (!mapFull) return;
+  if (!fcGrid) fcGrid = fcGridFor(mapFull.center.lat, mapFull.center.lon);
+  const k = `${mapUI.model}|${fcGrid.key}`;
+  let d = fcCache[k];
+  if (!d) {
+    fcLoading = k; updateTimeLabel();
+    $('#mapNote').textContent = 'Loading model forecast…';
+    try { d = await loadForecastGrid(fcGrid, mapUI.model); }
+    catch (e) { $('#mapNote').textContent = `Couldn’t load: ${e.message}`; fcLoading = null; return; }
+    fcLoading = null;
+    if (mapUI.mode !== 'fc' || k !== `${mapUI.model}|${fcGrid.key}`) return;
+  }
+  if (!d.has) { $('#mapNote').textContent = `${SRC[mapUI.model].name} doesn’t cover this area.`; mapFull.setForecastImage(null, null); updateTimeLabel(); return; }
+  const h = clamp(mapUI.hour, 0, d.times.length - 1);
+  const im = forecastImage(d, h);
+  mapFull.setForecastImage(im.canvas, fcGrid.box);
+  $('#mapNote').textContent = im.maxP < 0.05 ? 'No precipitation in this model for that hour.' : '';
+  updateTimeLabel();
+}
+function maybeOfferReload() {
+  if (mapUI.mode !== 'fc' || !fcGrid || !mapFull) return;
+  const far = Math.abs(mapFull.center.lat - fcGrid.lat0) > fcGrid.dLat * 3.5 || Math.abs(mapFull.center.lon - fcGrid.lon0) > fcGrid.dLon * 2.8;
+  $('#mapHere').hidden = !far;
+}
+function stepMap(dir = 1) {
+  if (mapUI.mode === 'radar') mapUI.frame = (mapUI.frame + dir + RADAR_FRAMES.length) % RADAR_FRAMES.length;
+  else { const d = currentFC(); const n = d ? d.times.length : 48; mapUI.hour = (mapUI.hour + dir + n) % n; }
+  $('#mapSlider').value = mapUI.mode === 'radar' ? mapUI.frame : mapUI.hour;
+  if (mapUI.mode === 'radar') { mapFull && mapFull.schedule(); updateTimeLabel(); } else refreshForecastLayer();
+}
+function startPlay() {
+  stopPlay();
+  mapUI.playing = true; renderMapControls();
+  const tick = () => {
+    if (!mapUI.playing) return;
+    stepMap(1);
+    const atEnd = mapUI.mode === 'radar' ? mapUI.frame === RADAR_FRAMES.length - 1 : false;
+    mapTimer = setTimeout(tick, atEnd ? 1600 : mapUI.mode === 'radar' ? 650 : 750);
+  };
+  mapTimer = setTimeout(tick, 700);
+}
+function stopPlay() { clearTimeout(mapTimer); mapTimer = null; if (mapUI.playing) { mapUI.playing = false; if ($('#mapPlay')) renderMapControls(); } }
+
+function mapAction(a, el) {
+  const v = el.dataset.v;
+  switch (a) {
+    case 'map-open': openMap(); return true;
+    case 'map-mode':
+      if (v === 'radar' && !radarOK()) return true;
+      stopPlay(); mapUI.mode = v; renderMapControls();
+      if (mapFull) { mapFull.minZ = v === 'fc' ? 7 : 4; if (mapFull.z < mapFull.minZ) mapFull.setZoom(mapFull.minZ); else mapFull.draw(); }
+      if (v === 'fc') refreshForecastLayer(); else $('#mapNote').textContent = '';
+      $('#mapHere').hidden = true; maybeOfferReload();
+      return true;
+    case 'map-model': mapUI.model = v; renderMapControls(); refreshForecastLayer(); return true;
+    case 'map-play': if (mapUI.playing) stopPlay(); else startPlay(); return true;
+    case 'map-zoom': mapFull && mapFull.setZoom(mapFull.z + (+v)); return true;
+    case 'map-center': if (mapFull && state.place) { mapFull.center = { lat: state.place.lat, lon: state.place.lon }; mapFull.draw(); maybeOfferReload(); } return true;
+    case 'map-base': mapUI.base = mapUI.base === 'dark' ? 'topo' : 'dark'; renderMapControls(); mapFull && mapFull.draw(); return true;
+    case 'map-here': if (mapFull) { fcGrid = fcGridFor(mapFull.center.lat, mapFull.center.lon); $('#mapHere').hidden = true; refreshForecastLayer(); } return true;
+    default: return false;
+  }
+}
+$('#mapSlider').addEventListener('input', (e) => {
+  stopPlay();
+  if (mapUI.mode === 'radar') { mapUI.frame = +e.target.value; mapFull && mapFull.schedule(); updateTimeLabel(); }
+  else { mapUI.hour = +e.target.value; refreshForecastLayer(); }
+});
+// stop animation when the map sheet closes; new place → new forecast grid
+new MutationObserver(() => { if ($('#sheetMap').hidden) stopPlay(); })
+  .observe($('#sheetMap'), { attributes: true, attributeFilter: ['hidden'] });
 
 /* ------------------------------------------------------------------ boot */
 if ('serviceWorker' in navigator && location.protocol === 'https:') {
