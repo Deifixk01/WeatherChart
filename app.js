@@ -907,9 +907,9 @@ function render() {
 
   app.innerHTML = [
     heroHTML(M),
+    alertsHTML(),
     hourlyHTML(M),
     dailyHTML(M),
-    alertsHTML(),
     mapCardHTML(),
     route.length >= 2 ? routeHTML() : '',
     snowHTML(M),
