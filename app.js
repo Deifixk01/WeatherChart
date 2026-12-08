@@ -1988,7 +1988,8 @@ function departTime() {
   const tz = routeData?.stops?.find((s) => s.tz)?.tz || 'America/Los_Angeles';
   const hourNow = parseInt(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' }).format(now), 10);
   const minNow = parseInt(new Intl.DateTimeFormat('en-US', { timeZone: tz, minute: 'numeric' }).format(now), 10);
-  let addH = 7 - hourNow; if (addH <= 0) addH += 24;
+  let addH = 6 - hourNow; if (addH <= 0) addH += 24;
+  //let addH = 7 - hourNow; if (addH <= 0) addH += 24;
   return now + addH * HOUR - minNow * 60e3;
 }
 
@@ -2048,7 +2049,7 @@ function routeHTML() {
   const datas = routeData && routeData.key === routeKey() ? (routeUI.reversed ? [...routeData.stops].reverse() : routeData.stops) : null;
   const end = (p) => p.area || p.name;
   const title = `${end(stops[0])} → ${end(stops[stops.length - 1])}`;
-  const opts = [[0, 'Now'], [1, '+1h'], [2, '+2h'], [4, '+4h'], ['am', '7 AM']];
+  const opts = [[0, 'Now'], [1, '+1h'], [2, '+2h'], [4, '+4h'], ['am', '6 AM']];
   const totalMin = Math.round(stops.slice(1).reduce((m, p, i) => m + (haversineKm(stops[i], p) * 1.3) / Math.min(stops[i].kmh || 90, p.kmh || 90) * 60, 0));
   const seg = opts.map(([v, l]) => `<button class="${routeUI.depart === v ? 'is-on' : ''}" data-action="route-depart" data-v="${v}">${l}</button>`).join('');
   const head = `<div class="card__title">${ico('route')}${esc(title)}<span class="spacer" style="display:flex;gap:14px;white-space:nowrap;flex:none"><button class="link-btn" style="font-size:13px;min-height:0" data-action="route-flip" aria-label="Reverse direction">⇄ ${routeUI.reversed ? 'Outbound' : 'Return'}</button><button class="link-btn" style="font-size:13px;min-height:0" data-action="route-edit">Edit</button></span></div>
