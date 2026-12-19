@@ -19,8 +19,8 @@ An iPhone web app that puts forecasts from many weather models side by side, so 
 - **Map**: a small radar map on the main screen. Tap it for a full-screen map you can drag and zoom (pinch, double-tap or the + and − buttons).
   - **Radar** plays the last 50 minutes of National Weather Service NEXRAD radar, US only, using tiles from the Iowa Environmental Mesonet at Iowa State University.
   - **Model forecast** shows where each model puts rain (blue) and snow (purple) over the next 48 hours. Switch between GFS/HRRR, ECMWF, ICON, GEM, NBM and UK Met to compare them, and drag the slider or press play. If you move the map far away, tap "Load forecast for this area".
-  - The base map is the US Geological Survey topo map, shown dark by default with a toggle to normal colors. Your route, if you've set one, is drawn on the map.
-- **Drive card**: add the stops on a drive you make often. The route starts empty, and the stops you add are saved only on your phone, never in these files. Each stop is checked against 6 models at about the time you'd reach it. Stops are flagged for snow, freezing rain, possible black ice, fog or gusty winds. You can leave now, in 1, 2 or 4 hours, or at 7 AM, and tap **Return** for the drive back. **Edit** lets you search for and add stops, reorder them or remove them.
+  - The base map is the US Geological Survey topo map, shown dark by default with a toggle to normal colors. Your pinned places are marked on the map.
+- **At a glance**: pin up to 8 places you check often. Each shows the weather for the current hour as the median of 6 models: temperature with the range across models, conditions, chance of precipitation, how many models show precipitation, and a flag for snow, freezing rain, possible icy roads, fog or gusty winds. Tap a place to open its full forecast, or tap **Edit** to add, reorder or remove places. The list is saved only on your phone, and one request covers every place.
 - **Inland Northwest quick picks**: Spokane, Spokane Valley, Plummer, St. Maries, Coeur d'Alene, Post Falls, Sandpoint, Bonners Ferry, Kellogg, Moscow, Pullman, Lewiston, Colville, Ritzville, Lookout Pass, Schweitzer and Mount Spokane.
 - **Saved places**: search by "City, State, Country", ZIP code or coordinates. The app never asks for your location.
 - **Units**: °F/mph/in or °C/km/h/mm.
@@ -56,6 +56,7 @@ To update the app later, upload changed files to the repo again. The app picks u
 ## Notes
 
 - There is no build step, no framework and no server. Each forecast is fetched directly from its provider by your phone.
+- **Avoiding "too many requests" errors:** the app sends at most 2 requests at a time to Open-Meteo (3 to other services), reuses answers for a few minutes, and keeps its own count so it stays under Open-Meteo's 600-calls-a-minute limit. If a server still says it is busy, the app waits and retries on its own, then tries any failed sources again about 25 seconds later. Tapping refresh twice within 2 minutes doesn't ask every source again.
 - The free Open-Meteo API allows 10,000 calls a day for non-commercial use. One refresh uses about 10 calls. Each model you view on the forecast map uses about 140 calls (one per map point), and the app reuses it for an hour.
 - Each model has a different forecast length, so later days include fewer sources. For example, Météo-France covers 4 days and UKMO covers 7. The small number next to each day's ± badge shows how many sources reach that day.
 - Weather data comes from Open-Meteo.com (CC BY 4.0), MET Norway and the US National Weather Service.

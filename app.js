@@ -314,11 +314,100 @@ function moonInfo(ms) {
   return { p, illum, name, nextFull: ms + toFull * 864e5, nextNew: ms + toNew * 864e5 };
 }
 
-/* ----------------------------------------------------------------- fetch */
-async function getJSON(url, { timeout = 15000, retries = 0 } = {}) {
-  for (let attempt = 0; ; attempt++) {
+/* ----------------------------------------------------------------- fetch
+   Every request goes through a small queue per host, so the app never fires
+   a burst of requests at a free API. Identical requests that are already in
+   flight are shared, and responses are kept for a few minutes. A "too many
+   requests" reply pauses that host and retries with a growing delay.         */
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const hostOf = (url) => { try { return new URL(url).host; } catch { return ''; } };
+const isOMHost = (h) => /(^|\.)open-meteo\.com$/.test(h);
+
+const lanes = {};
+function lane(host) {
+  const max = isOMHost(host) ? 2 : 3;
+  return (lanes[host] ||= { active: 0, queue: [], last: 0, pausedUntil: 0, timer: null, max, normalMax: max, slowUntil: 0 });
+}
+function pump(L) {
+  if (L.timer) return;
+  if (L.slowUntil && Date.now() > L.slowUntil) { L.slowUntil = 0; L.max = L.normalMax; }
+  while (L.active < L.max && L.queue.length) {
+    const wait = Math.max(L.pausedUntil, L.last + 120) - Date.now();
+    if (wait > 0) { L.timer = setTimeout(() => { L.timer = null; pump(L); }, wait); return; }
+    L.active++; L.last = Date.now();
+    let done = false;
+    L.queue.shift()(() => { if (!done) { done = true; L.active--; pump(L); } });
+  }
+}
+const acquire = (host) => new Promise((resolve) => { const L = lane(host); L.queue.push(resolve); pump(L); });
+// after a "too many requests" reply: wait, then send one at a time for 30 seconds
+function pauseHost(host, ms) {
+  const L = lane(host);
+  L.pausedUntil = Math.max(L.pausedUntil, Date.now() + ms);
+  L.max = 1; L.slowUntil = Date.now() + ms + 30e3;
+}
+
+// Open-Meteo's free tier allows 600 calls a minute. Requests with many variables,
+// models or locations count as several calls, so the app keeps its own tally and
+// stays under 480 a minute. The tally is saved so it survives reopening the app.
+const OM_BUDGET = 480;
+let omLog = LS.get('wx.omlog', []).filter((x) => Array.isArray(x) && Date.now() - x[0] < 60e3);
+function omWeight(url) {
+  let q; try { q = new URL(url).searchParams; } catch { return 1; }
+  const count = (k) => (q.get(k) ? q.get(k).split(',').filter(Boolean).length : 0);
+  const locs = Math.max(1, count('latitude'));
+  const vars = count('hourly') + count('daily') + count('current') + count('minutely_15');
+  const models = Math.max(1, count('models'));
+  const days = (+q.get('forecast_days') || 7) + (+q.get('past_days') || 0);
+  return locs * Math.max(1, (vars * models) / 10) * Math.max(1, days / 14);
+}
+async function omReserve(weight, maxWait) {
+  for (;;) {
+    const now = Date.now();
+    omLog = omLog.filter((x) => now - x[0] < 60e3);
+    const used = sum(omLog.map((x) => x[1]));
+    if (used + weight <= OM_BUDGET || !omLog.length) { omLog.push([now, weight]); LS.set('wx.omlog', omLog); return; }
+    // wait until enough of the last minute's calls have aged out
+    let left = used, wait = 60e3;
+    for (const [ts, w] of omLog) { left -= w; if (left + weight <= OM_BUDGET) { wait = ts + 60e3 - now + 300; break; } }
+    if (wait > maxWait) {
+      const e = new Error(`Free API limit for this minute reached. Try again in ${Math.ceil(wait / 1000)} s.`);
+      e.status = 429; e.final = true; throw e;
+    }
+    await sleep(wait);
+  }
+}
+
+const _cache = new Map();    // url -> { ts, data, sticky }
+const _inflight = new Map(); // url -> promise
+let cacheFloor = 0;          // a manual refresh ignores cached answers older than this
+function cached(url, ttl) {
+  const c = _cache.get(url);
+  if (!c || Date.now() - c.ts > ttl || (!c.sticky && c.ts < cacheFloor)) return undefined;
+  return c.data;
+}
+function getJSON(url, { timeout = 15000, retries = 1, ttl = 0, sticky = false, maxWait = 45e3, retry429 = true } = {}) {
+  if (ttl) { const c = cached(url, ttl); if (c !== undefined) return Promise.resolve(c); }
+  if (_inflight.has(url)) return _inflight.get(url);
+  const p = fetchWithRetry(url, { timeout, retries, maxWait, retry429 }).then((data) => {
+    if (ttl) {
+      _cache.set(url, { ts: Date.now(), data, sticky });
+      if (_cache.size > 80) { const cut = Date.now() - 6 * HOUR; for (const [k, v] of _cache) if (v.ts < cut) _cache.delete(k); }
+    }
+    return data;
+  }).finally(() => _inflight.delete(url));
+  _inflight.set(url, p);
+  return p;
+}
+async function fetchWithRetry(url, { timeout, retries, maxWait, retry429 }) {
+  const host = hostOf(url), om = isOMHost(host);
+  let attempt = 0, busy = 0;
+  for (;;) {
+    if (om) await omReserve(omWeight(url), maxWait);
+    const release = await acquire(host);
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeout);
+    let delay = 0;
     try {
       const r = await fetch(url, { signal: ctl.signal });
       if (!r.ok) {
@@ -327,16 +416,37 @@ async function getJSON(url, { timeout = 15000, retries = 0 } = {}) {
           const j = await r.json();
           msg = j.reason || j.message || j.detail || j.title || (j.error && (j.error.message || j.error)) || msg;
         } catch { /* not json */ }
-        const e = new Error(String(msg).slice(0, 140)); e.status = r.status; throw e;
-      }
-      return await r.json();
-    } catch (e) {
-      if (attempt >= retries || e.status === 400 || e.status === 401 || e.status === 403 || e.status === 404) {
-        if (e.name === 'AbortError') throw new Error('Timed out');
+        const e = new Error(String(msg).slice(0, 140)); e.status = r.status;
+        const ra = parseFloat(r.headers.get('Retry-After'));
+        if (isNum(ra)) e.retryAfter = ra * 1000;
         throw e;
       }
-      await new Promise((res) => setTimeout(res, 600));
-    } finally { clearTimeout(timer); }
+      return await r.json();
+    } catch (err) {
+      const e = err.name === 'AbortError' ? new Error('Timed out') : err;
+      if (e.status === 429) {
+        const site = om ? 'Open-Meteo' : host.replace(/^api\./, '');
+        if (/hour|daily|day/i.test(e.message)) {
+          const x = new Error(`${site}’s free limit is used up for now. Try again later.`); x.status = 429; x.final = true; throw x;
+        }
+        const wait = isNum(e.retryAfter) ? e.retryAfter : /minute/i.test(e.message) ? 20e3 : 1500 * 2 ** busy + Math.random() * 1000;
+        if (!retry429 || busy >= 3 || wait > maxWait) {
+          const x = new Error(`${site} is busy (too many requests).`); x.status = 429; throw x;
+        }
+        busy++;
+        pauseHost(host, wait); // everything queued for this host waits too
+        renderSoon();
+      } else if ((e.status && e.status < 500) || attempt >= retries) {
+        throw e;
+      } else {
+        delay = 800 * 2 ** attempt;
+        attempt++;
+      }
+    } finally {
+      clearTimeout(timer);
+      release();
+    }
+    if (delay) await sleep(delay);
   }
 }
 const c4 = (n) => Number(n).toFixed(4);
@@ -402,7 +512,7 @@ async function fetchOM(src, loc) {
     const url = `https://api.open-meteo.com/v1/forecast?latitude=${c4(loc.lat)}&longitude=${c4(loc.lon)}&models=${model}` +
       `&hourly=${OM_HOURLY}&daily=${OM_DAILY}&timezone=auto&timeformat=unixtime&forecast_days=11&wind_speed_unit=kmh`;
     try {
-      const j = await getJSON(url, { retries: 1 });
+      const j = await getJSON(url, { ttl: 10 * 60e3 });
       const hourly = parseOMHourly(j.hourly);
       if (!hourly.length) throw new Error('No data for this location');
       return { hourly, daily: parseOMDaily(j.daily), coverageCheck: true, model };
@@ -418,10 +528,10 @@ async function fetchBase(loc) {
   const common = `latitude=${c4(loc.lat)}&longitude=${c4(loc.lon)}&timezone=auto&timeformat=unixtime&wind_speed_unit=kmh&past_days=1&forecast_days=11`;
   let j;
   try {
-    j = await getJSON(`https://api.open-meteo.com/v1/forecast?${common}&current=${cur}&hourly=${hourly}&daily=${daily}&minutely_15=precipitation&forecast_minutely_15=12`, { retries: 1 });
+    j = await getJSON(`https://api.open-meteo.com/v1/forecast?${common}&current=${cur}&hourly=${hourly}&daily=${daily}&minutely_15=precipitation&forecast_minutely_15=12`, { ttl: 10 * 60e3 });
   } catch (e) {
     if (e.status !== 400) throw e;
-    j = await getJSON(`https://api.open-meteo.com/v1/forecast?${common}&current=${cur}&hourly=${hourly}&daily=${daily}`);
+    j = await getJSON(`https://api.open-meteo.com/v1/forecast?${common}&current=${cur}&hourly=${hourly}&daily=${daily}`, { ttl: 10 * 60e3 });
   }
   const c = j.current || {};
   const m15 = j.minutely_15 && j.minutely_15.time
@@ -449,12 +559,12 @@ async function fetchBase(loc) {
 }
 
 async function fetchAQ(loc) {
-  const j = await getJSON(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${c4(loc.lat)}&longitude=${c4(loc.lon)}&current=us_aqi,european_aqi,pm2_5,pm10,ozone,nitrogen_dioxide&timezone=auto`);
+  const j = await getJSON(`https://air-quality-api.open-meteo.com/v1/air-quality?latitude=${c4(loc.lat)}&longitude=${c4(loc.lon)}&current=us_aqi,european_aqi,pm2_5,pm10,ozone,nitrogen_dioxide&timezone=auto`, { ttl: 30 * 60e3 });
   return j.current || null;
 }
 
 async function fetchAlerts(loc) {
-  const j = await getJSON(`https://api.weather.gov/alerts/active?point=${c4(loc.lat)},${c4(loc.lon)}`);
+  const j = await getJSON(`https://api.weather.gov/alerts/active?point=${c4(loc.lat)},${c4(loc.lon)}`, { ttl: 2 * 60e3 });
   return (j.features || []).map((f) => f.properties).map((p) => ({
     event: p.event, headline: p.headline, severity: p.severity, desc: p.description, instr: p.instruction,
     ends: p.ends || p.expires, sender: p.senderName,
@@ -462,13 +572,13 @@ async function fetchAlerts(loc) {
 }
 
 async function fetchAFD(loc) {
-  const p = await getJSON(`https://api.weather.gov/points/${c4(loc.lat)},${c4(loc.lon)}`, { retries: 1 });
+  const p = await getJSON(`https://api.weather.gov/points/${c4(loc.lat)},${c4(loc.lon)}`, { ttl: 24 * HOUR, sticky: true });
   const office = p.properties?.cwa;
   if (!office) return null;
-  const list = await getJSON(`https://api.weather.gov/products/types/AFD/locations/${office}`, { retries: 1 });
+  const list = await getJSON(`https://api.weather.gov/products/types/AFD/locations/${office}`, { ttl: 15 * 60e3 });
   const first = (list['@graph'] || [])[0];
   if (!first) return null;
-  const prod = await getJSON(`https://api.weather.gov/products/${first.id}`, { retries: 1 });
+  const prod = await getJSON(`https://api.weather.gov/products/${first.id}`, { ttl: 6 * HOUR, sticky: true });
   return { office, issued: Date.parse(prod.issuanceTime || first.issuanceTime), text: prod.productText || '' };
 }
 function parseAFD(text) {
@@ -489,12 +599,12 @@ function parseAFD(text) {
 }
 
 async function fetchNWS(loc) {
-  const p = await getJSON(`https://api.weather.gov/points/${c4(loc.lat)},${c4(loc.lon)}`, { retries: 1 });
+  const p = await getJSON(`https://api.weather.gov/points/${c4(loc.lat)},${c4(loc.lon)}`, { ttl: 24 * HOUR, sticky: true });
   const pr = p.properties;
   const [hf, df, gd] = await Promise.all([
-    getJSON(pr.forecastHourly, { retries: 2 }),
-    getJSON(pr.forecast, { retries: 2 }),
-    getJSON(pr.forecastGridData, { retries: 1 }).catch(() => null),
+    getJSON(pr.forecastHourly, { retries: 2, ttl: 10 * 60e3 }),
+    getJSON(pr.forecast, { retries: 2, ttl: 10 * 60e3 }),
+    getJSON(pr.forecastGridData, { ttl: 10 * 60e3 }).catch(() => null),
   ]);
   const toC = (v, unit) => (unit === 'F' ? (v - 32) * 5 / 9 : v);
   const mph = (s) => { const n = String(s || '').match(/\d+/g); return n ? +n[n.length - 1] * 1.609344 : null; };
@@ -549,7 +659,7 @@ async function fetchNWS(loc) {
 }
 
 async function fetchMETNO(loc) {
-  const j = await getJSON(`https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=${c4(loc.lat)}&lon=${c4(loc.lon)}`, { retries: 1 });
+  const j = await getJSON(`https://api.met.no/weatherapi/locationforecast/2.0/complete?lat=${c4(loc.lat)}&lon=${c4(loc.lon)}`, { ttl: 10 * 60e3 });
   const ts = j.properties.timeseries;
   const hourly = [];
   for (let i = 0; i < ts.length; i++) {
@@ -579,7 +689,7 @@ async function fetchMETNO(loc) {
 }
 
 async function fetchVC(loc, key) {
-  const j = await getJSON(`https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/${c4(loc.lat)},${c4(loc.lon)}?unitGroup=metric&include=days,hours&key=${encodeURIComponent(key)}&contentType=json`);
+  const j = await getJSON(`https://weather.visualcrossing.com/VisualCrossingWebServices/rest/services/timeline/${c4(loc.lat)},${c4(loc.lon)}?unitGroup=metric&include=days,hours&key=${encodeURIComponent(key)}&contentType=json`, { ttl: 15 * 60e3, retry429: false });
   const hourly = [], daily = [];
   (j.days || []).slice(0, 11).forEach((dd) => {
     daily.push({ date: dd.datetime, snow: dd.snow ?? null, hi: dd.tempmax, lo: dd.tempmin, pop: dd.precipprob, precip: dd.precip, code: textToWmo(dd.conditions || dd.icon), wind: dd.windspeed });
@@ -593,7 +703,7 @@ async function fetchVC(loc, key) {
 }
 
 async function fetchTIO(loc, key) {
-  const j = await getJSON(`https://api.tomorrow.io/v4/weather/forecast?location=${c4(loc.lat)},${c4(loc.lon)}&apikey=${encodeURIComponent(key)}&units=metric&timesteps=1h,1d`);
+  const j = await getJSON(`https://api.tomorrow.io/v4/weather/forecast?location=${c4(loc.lat)},${c4(loc.lon)}&apikey=${encodeURIComponent(key)}&units=metric&timesteps=1h,1d`, { ttl: 30 * 60e3, retry429: false });
   const tl = j.timelines || {};
   const ms = (v) => (isNum(v) ? v * 3.6 : null);
   const hourly = (tl.hourly || []).map(({ time, values: v }) => ({
@@ -612,7 +722,7 @@ async function fetchTIO(loc, key) {
 }
 
 async function fetchWAPI(loc, key) {
-  const j = await getJSON(`https://api.weatherapi.com/v1/forecast.json?key=${encodeURIComponent(key)}&q=${c4(loc.lat)},${c4(loc.lon)}&days=10&aqi=no&alerts=no`);
+  const j = await getJSON(`https://api.weatherapi.com/v1/forecast.json?key=${encodeURIComponent(key)}&q=${c4(loc.lat)},${c4(loc.lon)}&days=10&aqi=no&alerts=no`, { ttl: 15 * 60e3, retry429: false });
   const hourly = [], daily = [];
   (j.forecast?.forecastday || []).forEach((fd) => {
     const d = fd.day;
@@ -627,7 +737,7 @@ async function fetchWAPI(loc, key) {
 }
 
 async function fetchOWM(loc, key) {
-  const j = await getJSON(`https://api.openweathermap.org/data/2.5/forecast?lat=${c4(loc.lat)}&lon=${c4(loc.lon)}&appid=${encodeURIComponent(key)}&units=metric`);
+  const j = await getJSON(`https://api.openweathermap.org/data/2.5/forecast?lat=${c4(loc.lat)}&lon=${c4(loc.lon)}&appid=${encodeURIComponent(key)}&units=metric`, { ttl: 15 * 60e3, retry429: false });
   const hourly = (j.list || []).map((x) => ({
     t: x.dt * 1000, temp: x.main.temp, feels: x.main.feels_like, rh: x.main.humidity,
     pop: isNum(x.pop) ? x.pop * 100 : null,
@@ -662,65 +772,101 @@ function srcBlocked(s) {
   return null;
 }
 
-async function load(place, { keepOld = false } = {}) {
+async function load(place, { keepOld = false, manual = false, fresh = false } = {}) {
   if (!place) return;
-  const token = ++loadToken;
   const samePlace = state.place && Math.abs(state.place.lat - place.lat) < 1e-4 && Math.abs(state.place.lon - place.lon) < 1e-4;
+  if (samePlace && state.loading) return; // a refresh is already running
+  const old = state.data;
+  if (manual && samePlace && old && old.base && Date.now() - old.ts < 2 * 60e3) {
+    // just refreshed: only retry what failed, rather than asking every source again
+    if (failedSources(old).length || !old.base) retryFailed(loadToken);
+    else toast('Already up to date');
+    return;
+  }
+  if (manual || fresh) cacheFloor = Date.now();
+  const token = ++loadToken;
   state.place = place;
   LS.set('wx.place', place);
   TZ = place.tz || deviceTZ;
-  const old = state.data;
   state.data = { key: `${c4(place.lat)},${c4(place.lon)}`, ts: Date.now(), base: null, aq: null, alerts: null, src: {}, status: {} };
   if (keepOld && samePlace && old) { // keep previous values on screen while refreshing
-    Object.assign(state.data, { base: old.base, aq: old.aq, alerts: old.alerts, src: { ...old.src }, status: { ...old.status } });
+    Object.assign(state.data, { base: old.base, aq: old.aq, alerts: old.alerts, afd: old.afd, src: { ...old.src }, status: { ...old.status } });
   }
   const D = state.data;
-  loadRoute(keepOld);
   state.loading = true;
   setSpinning(true);
   renderSoon(0);
 
-  const jobs = [];
-  jobs.push(fetchBase(place).then((b) => {
-    if (token !== loadToken) return;
-    D.base = b;
-    if (b.tz && b.tz !== TZ) { TZ = b.tz; place.tz = b.tz; LS.set('wx.place', place); }
-    renderSoon();
-  }).catch((e) => { if (token === loadToken) { D.baseError = e.message; renderSoon(); } }));
-
-  if (!place.cc || isUS(place)) {
-    jobs.push(fetchAFD(place).then((a) => { if (token === loadToken) { D.afd = a; renderSoon(); } }).catch(() => {}));
-  }
-  jobs.push(fetchAQ(place).then((a) => { if (token === loadToken) { D.aq = a; renderSoon(); } }).catch(() => {}));
-  if (!place.cc || isUS(place)) {
-    jobs.push(fetchAlerts(place).then((a) => { if (token === loadToken) { D.alerts = a; renderSoon(); } }).catch(() => {}));
-  }
-
+  // Order matters: the queue sends these a couple at a time, most important first.
+  const jobs = [runBase(place, token, D)];
+  loadGlance(manual || fresh);
   for (const s of SOURCES) {
     if (!settings.enabled[s.id]) { D.status[s.id] = { state: 'off' }; delete D.src[s.id]; continue; }
     const blocked = srcBlocked(s);
     if (blocked) { D.status[s.id] = { state: 'blocked', msg: blocked }; delete D.src[s.id]; continue; }
-    if (!D.src[s.id]) D.status[s.id] = { state: 'loading' };
-    const t0 = performance.now();
-    jobs.push(ADAPTERS[s.kind](s, place).then((res) => {
-      if (token !== loadToken) return;
-      D.src[s.id] = res;
-      D.status[s.id] = { state: 'ok', ms: Math.round(performance.now() - t0) };
-      renderSoon();
-    }).catch((e) => {
-      if (token !== loadToken) return;
-      // NWS returns 404 outside its coverage: treat as "not available here"
-      const msg = (s.kind === 'nws' && e.status === 404) || (s.usOnly && /outside|not available|no data/i.test(e.message || '')) ? 'US locations only' : e.message || 'Failed';
-      if (!D.src[s.id]) D.status[s.id] = { state: 'error', msg };
-      renderSoon();
-    }));
+    jobs.push(runSource(s, place, token, D));
   }
+  if (!place.cc || isUS(place)) {
+    jobs.push(fetchAlerts(place).then((a) => { if (token === loadToken) { D.alerts = a; renderSoon(); } }).catch(() => {}));
+    jobs.push(fetchAFD(place).then((a) => { if (token === loadToken) { D.afd = a; renderSoon(); } }).catch(() => {}));
+  }
+  jobs.push(fetchAQ(place).then((a) => { if (token === loadToken) { D.aq = a; renderSoon(); } }).catch(() => {}));
 
   await Promise.allSettled(jobs);
   if (token !== loadToken) return;
   state.loading = false;
   setSpinning(false);
   D.ts = Date.now();
+  renderSoon(0);
+  if (D.base) LS.set('wx.cache', D);
+  // If a server said "too many requests", try those sources once more in a little while.
+  if (failedSources(D, true).length || (D.baseBusy && !D.base)) {
+    setTimeout(() => { if (token === loadToken && !state.loading) retryFailed(token); }, 25e3);
+  }
+}
+
+function runBase(place, token, D) {
+  D.baseError = null;
+  return fetchBase(place).then((b) => {
+    if (token !== loadToken) return;
+    D.base = b; D.baseBusy = false;
+    if (b.tz && b.tz !== TZ) { TZ = b.tz; place.tz = b.tz; LS.set('wx.place', place); }
+    renderSoon();
+  }).catch((e) => {
+    if (token !== loadToken) return;
+    if (!D.base) { D.baseError = e.message; D.baseBusy = e.status === 429 && !e.final; }
+    renderSoon();
+  });
+}
+function runSource(s, place, token, D) {
+  if (!D.src[s.id]) D.status[s.id] = { state: 'loading' };
+  const t0 = performance.now();
+  return ADAPTERS[s.kind](s, place).then((res) => {
+    if (token !== loadToken) return;
+    D.src[s.id] = res;
+    D.status[s.id] = { state: 'ok', ms: Math.round(performance.now() - t0) };
+    renderSoon();
+  }).catch((e) => {
+    if (token !== loadToken) return;
+    // NWS returns 404 outside its coverage: treat as "not available here"
+    const msg = (s.kind === 'nws' && e.status === 404) || (s.usOnly && /outside|not available|no data/i.test(e.message || '')) ? 'US locations only' : e.message || 'Failed';
+    if (!D.src[s.id]) D.status[s.id] = { state: 'error', msg, busy: e.status === 429 && !e.final };
+    renderSoon();
+  });
+}
+function failedSources(D, busyOnly) {
+  return SOURCES.filter((s) => { const st = D.status[s.id]; return st && st.state === 'error' && (!busyOnly || st.busy); });
+}
+async function retryFailed(token) {
+  const D = state.data, place = state.place;
+  if (!D || !place || token !== loadToken) return;
+  const jobs = failedSources(D).map((s) => runSource(s, place, token, D));
+  if (!D.base) jobs.unshift(runBase(place, token, D));
+  if (!jobs.length) return;
+  state.loading = true; setSpinning(true); renderSoon(0);
+  await Promise.allSettled(jobs);
+  if (token !== loadToken) return;
+  state.loading = false; setSpinning(false);
   renderSoon(0);
   if (D.base) LS.set('wx.cache', D);
 }
@@ -907,18 +1053,18 @@ function render() {
 
   app.innerHTML = [
     heroHTML(M),
-    alertsHTML(),
     hourlyHTML(M),
     dailyHTML(M),
+    alertsHTML(),
     mapCardHTML(),
-    route.length >= 2 ? routeHTML() : '',
+    glance.length ? glanceHTML() : '',
     snowHTML(M),
     nowcastHTML(M),
     compareHTML(M),
     gridHTML(M),
     afdHTML(),
     tilesHTML(M),
-    route.length < 2 ? routeSetupHTML() : '',
+    glance.length ? '' : glanceSetupHTML(),
     sourcesHTML(),
     footerHTML(),
   ].join('');
@@ -944,7 +1090,8 @@ function skeleton() {
     <div class="skel" style="height:100px;width:46%;margin:0 auto 12px"></div>
     <div class="skel" style="height:22px;width:40%;margin:0 auto"></div></div>
     <div class="card"><div class="skel" style="height:110px"></div></div>
-    <div class="card"><div class="skel" style="height:240px"></div></div>`;
+    <div class="card"><div class="skel" style="height:240px"></div></div>
+    ${Object.values(lanes).some((L) => L.slowUntil > Date.now()) ? '<p class="hint" style="text-align:center">The weather servers are busy. Retrying in a moment…</p>' : ''}`;
 }
 function errorBlock(msg) {
   return `<div class="card" style="margin-top:20vh;text-align:center"><p style="font-size:17px;font-weight:600;margin-bottom:6px">Couldn’t load the forecast</p>
@@ -1641,7 +1788,7 @@ function sourcesHTML() {
       txt = `✓ ${days} days`;
     } else if (st.state === 'loading') txt = 'Loading…';
     else if (st.state === 'blocked') txt = st.msg;
-    else if (st.state === 'error') { txt = st.msg; err = true; }
+    else if (st.state === 'error') { txt = st.msg + (st.busy ? ' Retrying shortly…' : ''); err = true; }
     else if (st.state === 'off') txt = 'Off';
     return `<div class="src-row"><span class="swatch${s.dash ? ' swatch--dash' : ''}" style="background:${s.color};color:${s.color}"></span>
       <div><div class="src-row__name">${esc(s.full)}</div><div class="src-row__meta">${esc(s.org)} · ${esc(s.note)}</div></div>
@@ -1676,7 +1823,7 @@ function ico(n) {
     text: '<path d="M4 6h16M4 11h16M4 16h10"/>',
     mountain: '<path d="M2.5 19.5l7-12 4 6.5 2.5-3.5 5.5 9z"/>',
     map: '<path d="M9 4L3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>',
-    route: '<circle cx="6" cy="18" r="2.5"/><circle cx="18" cy="6" r="2.5"/><path d="M8.5 18H15a3.5 3.5 0 0 0 0-7H9a3.5 3.5 0 0 1 0-7h6.5"/>',
+    pin: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
     snow: '<path d="M12 2.5v19M3.8 7.2l16.4 9.6M3.8 16.8l16.4-9.6M9.5 4l2.5 2 2.5-2M9.5 20l2.5-2 2.5 2"/>',
   }[n] || '';
   return `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${p}</svg>`;
@@ -1764,7 +1911,7 @@ async function doSearch(qRaw) {
   const seq = ++searchSeq;
   box.innerHTML = '<div class="empty">Searching…</div>';
   try {
-    const j = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=30&language=en&format=json`);
+    const j = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(name)}&count=30&language=en&format=json`, { ttl: HOUR, sticky: true });
     if (seq !== searchSeq) return;
     let res = j.results || [];
     if (quals.length) {
@@ -1836,13 +1983,13 @@ document.addEventListener('click', (e) => {
   const el = e.target.closest('[data-action]');
   if (!el) return;
   const a = el.dataset.action, v = el.dataset.v;
-  if (a.startsWith('route-') && routeAction(a, el)) return;
+  if (a.startsWith('glance-') && glanceAction(a, el)) return;
   if (a.startsWith('map-') && mapAction(a, el)) return;
   switch (a) {
     case 'open-search': openSheet('#sheetSearch'); renderSaved(); renderQuick(); setTimeout(() => $('#searchInput').focus(), 350); break;
     case 'open-settings': renderSettings(); openSheet('#sheetSettings'); break;
     case 'close-sheet': closeSheet(); break;
-    case 'refresh': if (state.place) load(state.place, { keepOld: true }); break;
+    case 'refresh': if (state.place) load(state.place, { keepOld: true, manual: true }); break;
     case 'pick': {
       const r = lastResults[+el.dataset.i];
       if (r) choosePlace({ name: r.name, admin1: r.admin1 || '', country: r.country || '', cc: r.country_code || '', lat: r.latitude, lon: r.longitude, tz: r.timezone || null });
@@ -1867,7 +2014,7 @@ document.addEventListener('click', (e) => {
 });
 $('#btnPlace').addEventListener('click', () => { openSheet('#sheetSearch'); renderSaved(); renderQuick(); setTimeout(() => $('#searchInput').focus(), 350); });
 $('#btnSettings').addEventListener('click', () => { renderSettings(); openSheet('#sheetSettings'); });
-$('#btnRefresh').addEventListener('click', () => { if (state.place) load(state.place, { keepOld: true }); });
+$('#btnRefresh').addEventListener('click', () => { if (state.place) load(state.place, { keepOld: true, manual: true }); });
 $('#scrim').addEventListener('click', () => closeSheet());
 $('#searchInput').addEventListener('input', (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => doSearch(e.target.value), 280); });
 $('#searchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(searchTimer); doSearch(e.target.value).then(() => { if (lastResults.length === 1) $('[data-action="pick"]')?.click(); }); } });
@@ -1904,7 +2051,7 @@ let rzT; window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setT
     if (y0 == null) return;
     if (dy > 80 && state.place) {
       ptr.classList.add('is-loading');
-      load(state.place, { keepOld: true }).finally(() => { ptr.classList.remove('is-loading'); ptr.style.opacity = 0; ptr.style.transform = ''; });
+      load(state.place, { keepOld: true, manual: true }).finally(() => { ptr.classList.remove('is-loading'); ptr.style.opacity = 0; ptr.style.transform = ''; });
     } else { ptr.style.opacity = 0; ptr.style.transform = ''; }
     y0 = null;
   });
@@ -1912,217 +2059,198 @@ let rzT; window.addEventListener('resize', () => { clearTimeout(rzT); rzT = setT
 
 // refresh when coming back to the app after a while
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && state.place && state.data && Date.now() - state.data.ts > 15 * 60e3 && !state.loading) load(state.place, { keepOld: true });
+  if (document.visibilityState === 'visible' && state.place && state.data && Date.now() - state.data.ts > 15 * 60e3 && !state.loading) load(state.place, { keepOld: true, fresh: true });
 });
 
-/* ------------------------------------------------------------------ route
-   Weather along a drive (default: Plummer → Spokane Valley). Each stop is
-   checked at the time you'd reach it, across several models.             */
-const ROUTE_MODELS = [['ecmwf', 'ecmwf_ifs025'], ['gfs', 'gfs_seamless'], ['icon', 'icon_seamless'], ['gem', 'gem_seamless'], ['ukmo', 'ukmo_seamless'], ['nbm', 'ncep_nbm_conus']];
-const ROUTE_VARS = 'temperature_2m,precipitation,snowfall,precipitation_probability,weather_code,wind_gusts_10m';
-// The route starts empty. Stops you add are saved only on this device (localStorage).
-let route = LS.get('wx.route2', null) || [];
-const routeUI = { depart: 0, reversed: false };
-let routeData = null; // { ts, key, stops: [{ elevation, tz, models: { id: [rec] } }] }
-let routeLoading = false;
-const saveRoute = () => { LS.set('wx.route2', route); routeData = null; };
-const routeKey = () => route.map((p) => `${c4(p.lat)},${c4(p.lon)}`).join('|');
+/* ------------------------------------------------------------ at a glance
+   A short list of places you check often. Each one shows the weather for
+   the current hour across several models. One request covers every place. */
+const GLANCE_MODELS = [['ecmwf', 'ecmwf_ifs025'], ['gfs', 'gfs_seamless'], ['icon', 'icon_seamless'], ['gem', 'gem_seamless'], ['ukmo', 'ukmo_seamless'], ['nbm', 'ncep_nbm_conus']];
+const GLANCE_VARS = 'temperature_2m,apparent_temperature,precipitation,snowfall,precipitation_probability,weather_code,wind_gusts_10m,is_day';
+const GLANCE_MAX = 8;
+// The list is saved only on this device. Stops from the old drive card carry over.
+let glance = LS.get('wx.glance', null);
+if (!Array.isArray(glance)) { glance = LS.get('wx.route2', null) || []; LS.set('wx.glance', glance); }
+let glanceData = LS.get('wx.glanceData', null); // { ts, key, stops: [{ tz, models: { id: [rec] } }], error? }
+let glanceLoading = false, glanceDirty = false;
+const glanceModels = () => { const w = GLANCE_MODELS.filter(([id]) => settings.enabled[id] !== false); return w.length ? w : GLANCE_MODELS; };
+const glanceCoords = () => glance.map((p) => `${c4(p.lat)},${c4(p.lon)}`).join('|');
+const glanceKey = () => glanceCoords() + '#' + glanceModels().map((m) => m[0]).join(',');
+const saveGlance = () => { LS.set('wx.glance', glance); glanceDirty = true; };
+const LEVEL_COLOR = { good: 'var(--good)', warn: 'var(--warn)', serious: 'var(--serious)', critical: 'var(--critical)' };
 
-function haversineKm(a, b) {
-  const R = 6371, r = Math.PI / 180;
-  const dLat = (b.lat - a.lat) * r, dLon = (b.lon - a.lon) * r;
-  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLon / 2) ** 2;
-  return 2 * R * Math.asin(Math.sqrt(x));
-}
-
-function parseRouteModels(j, ids) {
-  const h = j.hourly || {};
-  const out = {};
+function parseGlance(j, ids) {
+  const h = j.hourly || {}, out = {};
+  if (!h.time) return out;
   for (const [id, model] of ids) {
     const sfx = ids.length > 1 ? '_' + model : '';
-    const T = h['temperature_2m' + sfx];
+    const col = (v) => h[v + sfx];
+    const T = col('temperature_2m');
     if (!T || !T.some(isNum)) continue;
+    const day = col('is_day') || h.is_day;
     out[id] = h.time.map((t, i) => ({
-      t: t * 1000, temp: T[i], precip: h['precipitation' + sfx]?.[i] ?? null, snow: h['snowfall' + sfx]?.[i] ?? null,
-      pop: h['precipitation_probability' + sfx]?.[i] ?? null, code: h['weather_code' + sfx]?.[i] ?? null, gust: h['wind_gusts_10m' + sfx]?.[i] ?? null,
+      t: t * 1000, temp: T[i], feels: col('apparent_temperature')?.[i] ?? null,
+      precip: col('precipitation')?.[i] ?? null, snow: col('snowfall')?.[i] ?? null,
+      pop: col('precipitation_probability')?.[i] ?? null, code: col('weather_code')?.[i] ?? null,
+      gust: col('wind_gusts_10m')?.[i] ?? null, isDay: day ? day[i] === 1 : null,
     }));
   }
   return out;
 }
-async function fetchRouteStop(p) {
-  const want = ROUTE_MODELS.filter(([id]) => settings.enabled[id] !== false);
-  const ids = want.length ? want : ROUTE_MODELS;
-  const base = `https://api.open-meteo.com/v1/forecast?latitude=${c4(p.lat)}&longitude=${c4(p.lon)}&hourly=${ROUTE_VARS}&timezone=auto&timeformat=unixtime&past_days=1&forecast_days=3&wind_speed_unit=kmh`;
+async function fetchGlance(list) {
+  const ids = glanceModels();
+  // past_days=1 lets us tell whether roads were wet in the hours before now (black ice)
+  const base = `https://api.open-meteo.com/v1/forecast?latitude=${list.map((p) => c4(p.lat)).join(',')}&longitude=${list.map((p) => c4(p.lon)).join(',')}` +
+    `&hourly=${GLANCE_VARS}&timezone=auto&timeformat=unixtime&past_days=1&forecast_days=1&wind_speed_unit=kmh`;
+  const asArr = (j) => (Array.isArray(j) ? j : [j]);
   try {
-    const j = await getJSON(`${base}&models=${ids.map((x) => x[1]).join(',')}`, { retries: 1 });
-    return { elevation: j.elevation, tz: j.timezone, models: parseRouteModels(j, ids) };
+    const arr = asArr(await getJSON(`${base}&models=${ids.map((x) => x[1]).join(',')}`, { ttl: 10 * 60e3 }));
+    return list.map((p, i) => (arr[i] ? { tz: arr[i].timezone, models: parseGlance(arr[i], ids) } : { error: 'No data' }));
   } catch (e) {
     if (e.status !== 400) throw e;
-    // one model name was rejected: ask for each model separately
-    const res = await Promise.allSettled(ids.map((pair) => getJSON(`${base}&models=${pair[1]}`).then((j) => ({ j, pair }))));
+    // one model name was rejected: ask for each model on its own, then merge
+    const res = await Promise.allSettled(ids.map((pair) => getJSON(`${base}&models=${pair[1]}`, { ttl: 10 * 60e3 }).then((j) => ({ arr: asArr(j), pair }))));
     const ok = res.filter((r) => r.status === 'fulfilled').map((r) => r.value);
     if (!ok.length) throw e;
-    const models = {};
-    ok.forEach(({ j, pair }) => Object.assign(models, parseRouteModels(j, [pair])));
-    return { elevation: ok[0].j.elevation, tz: ok[0].j.timezone, models };
+    return list.map((p, i) => {
+      const stop = { tz: null, models: {} };
+      ok.forEach(({ arr, pair }) => { const o = arr[i]; if (!o) return; stop.tz ||= o.timezone; Object.assign(stop.models, parseGlance(o, [pair])); });
+      return stop;
+    });
   }
 }
-async function loadRoute(force) {
-  if (route.length < 2 || routeLoading) return;
-  if (!force && routeData && routeData.key === routeKey() && Date.now() - routeData.ts < 10 * 60e3) return;
-  routeLoading = true;
-  const key = routeKey();
+async function loadGlance(force) {
+  if (!glance.length || glanceLoading) return;
+  const key = glanceKey();
+  const have = glanceData && glanceData.key === key && glanceData.stops;
+  if (!force && have && !glanceData.error && Date.now() - glanceData.ts < 10 * 60e3) return;
+  glanceLoading = true;
   try {
-    const stops = await Promise.all(route.map((p) => fetchRouteStop(p).catch((e) => ({ error: e.message }))));
-    if (key === routeKey()) routeData = { ts: Date.now(), key, stops };
+    const stops = await fetchGlance(glance);
+    if (key === glanceKey()) { glanceData = { ts: Date.now(), key, stops }; LS.set('wx.glanceData', glanceData); }
+  } catch (e) {
+    // keep showing earlier numbers if we have them; the current hour is still in them
+    if (key === glanceKey()) glanceData = { ...(have ? glanceData : { ts: Date.now(), key, stops: null }), error: e.message };
   } finally {
-    routeLoading = false;
+    glanceLoading = false;
     renderSoon(0);
   }
 }
 
-function departTime() {
-  const now = Date.now();
-  if (routeUI.depart !== 'am') return now + routeUI.depart * HOUR;
-  // next 7:00 AM in Pacific (route stops are all in this zone by default)
-  const tz = routeData?.stops?.find((s) => s.tz)?.tz || 'America/Los_Angeles';
-  const hourNow = parseInt(new Intl.DateTimeFormat('en-US', { timeZone: tz, hour: 'numeric', hourCycle: 'h23' }).format(now), 10);
-  const minNow = parseInt(new Intl.DateTimeFormat('en-US', { timeZone: tz, minute: 'numeric' }).format(now), 10);
-  let addH = 6 - hourNow; if (addH <= 0) addH += 24;
-  //let addH = 7 - hourNow; if (addH <= 0) addH += 24;
-  return now + addH * HOUR - minNow * 60e3;
-}
-
-// conditions for one stop at a given time
-function stopReport(stop, t) {
-  const ids = Object.keys(stop.models);
-  const at = [], prior = [];
-  for (const id of ids) {
-    const arr = stop.models[id];
+// one place, at time t (the current hour), across the models
+function glanceNow(stop, t) {
+  const at = [], wetBefore = [];
+  for (const [id, arr] of Object.entries(stop.models || {})) {
     let best = null, bd = Infinity;
-    for (const r of arr) { const d = Math.abs(r.t - t); if (d < bd && isNum(r.temp)) { bd = d; best = r; } }
-    if (best && bd <= 90 * 60e3) at.push({ id, r: best });
-    // precipitation in the 12 hours before arrival (for black ice)
-    const wetBefore = arr.some((r) => r.t <= t && r.t > t - 12 * HOUR && isNum(r.precip) && r.precip >= 0.2);
-    prior.push(wetBefore);
+    for (const r of arr) {
+      if (!isNum(r.temp)) continue;
+      const d = t - r.t;
+      const score = d >= 0 && d < HOUR ? d : Math.abs(d) + HOUR; // prefer the hour we're in
+      if (score < bd) { bd = score; best = r; }
+    }
+    if (best && Math.abs(best.t - t) <= 90 * 60e3) at.push({ id, r: best });
+    wetBefore.push(arr.some((r) => r.t <= t && r.t > t - 12 * HOUR && isNum(r.precip) && r.precip >= 0.2));
   }
   if (!at.length) return null;
-  const temps = at.map((x) => x.r.temp);
+  const R = at.map((x) => x.r), n = at.length, half = Math.max(2, Math.ceil(n / 2));
+  const temps = R.map((r) => r.temp), med = median(temps);
   const isWet = (r) => (isNum(r.precip) && r.precip >= 0.1) || isWetCode(r.code);
-  const wet = at.filter((x) => isWet(x.r));
-  const snowy = at.filter((x) => isNum(x.r.snow) && x.r.snow >= 0.1);
-  const frz = at.filter((x) => [56, 57, 66, 67].includes(x.r.code));
-  const fog = at.filter((x) => x.r.code === 45 || x.r.code === 48);
-  const med = median(temps);
-  const n = at.length;
-  const half = Math.max(2, Math.ceil(n / 2));
-  const snowRate = median(at.map((x) => x.r.snow));
-  const gust = median(at.map((x) => x.r.gust));
-  const code = dominantCode(at.map((x) => ({ code: x.r.code, w: 1 })));
-  let level = 'good', label = 'Looks good', detail = '';
-  const kind = snowy.length >= wet.length / 2 && snowy.length ? 'Snow' : 'Rain';
-  if (frz.length >= 2) { level = 'critical'; label = 'Freezing rain'; detail = `${frz.length} of ${n} models`; }
-  else if (wet.length >= half && med <= 0.5) { level = snowRate >= 0.5 ? 'critical' : 'serious'; label = kind === 'Snow' ? (snowRate >= 0.5 ? 'Snow on the road' : 'Light snow') : 'Rain on frozen road'; detail = `${wet.length} of ${n} models`; }
-  else if (wet.length >= half && med <= 2) { level = 'warn'; label = kind === 'Snow' ? 'Wet snow' : 'Cold rain, icy spots'; detail = `${wet.length} of ${n} models`; }
-  else if (wet.length >= half) { level = 'warn'; label = kind; detail = `${wet.length} of ${n} models`; }
-  else if (med <= 0 && prior.filter(Boolean).length >= Math.ceil(ids.length / 2)) { level = 'warn'; label = 'Black ice possible'; detail = 'wet earlier, now below freezing'; }
-  else if (fog.length >= half) { level = 'warn'; label = 'Fog'; detail = `${fog.length} of ${n} models`; }
-  else if (isNum(gust) && gust >= 50) { level = 'warn'; label = 'Gusty winds'; detail = `gusts ~${fWind(gust)} ${U.windU()}`; }
-  else if (wet.length) { detail = `${wet.length} of ${n} models show precipitation`; }
-  else { detail = `dry in all ${n} models`; }
-  return { at, med, min: Math.min(...temps), max: Math.max(...temps), n, wet, level, label, detail, code };
+  const wet = R.filter(isWet);
+  const snowy = R.filter((r) => isNum(r.snow) && r.snow >= 0.1).length;
+  const frz = R.filter((r) => [56, 57, 66, 67].includes(r.code)).length;
+  const fog = R.filter((r) => r.code === 45 || r.code === 48).length;
+  const snowRate = median(R.map((r) => r.snow));
+  const gust = median(R.map((r) => r.gust));
+  const code = dominantCode(R.map((r) => ({ code: r.code, w: 1 })));
+  const isDay = R.find((r) => r.isDay != null)?.isDay ?? true;
+  let level = 'good', flag = '';
+  if (frz >= 2) { level = 'critical'; flag = 'Freezing rain'; }
+  else if (wet.length >= half && snowy >= wet.length / 2) { level = isNum(snowRate) && snowRate >= 1 ? 'critical' : 'serious'; flag = level === 'critical' ? 'Heavy snow' : 'Snow'; }
+  else if (wet.length >= half && med <= 0.5) { level = 'serious'; flag = 'Rain near freezing'; }
+  else if (wet.length >= half) { level = 'warn'; flag = precipNoun(dominantCode(wet.map((r) => ({ code: r.code, w: 1 })))); }
+  else if (med <= 0 && wetBefore.filter(Boolean).length >= Math.ceil(wetBefore.length / 2)) { level = 'warn'; flag = 'Icy roads possible'; }
+  else if (fog >= half) { level = 'warn'; flag = 'Fog'; }
+  else if (isNum(gust) && gust >= 50) { level = 'warn'; flag = 'Gusty winds'; }
+  return {
+    at, n, med, min: Math.min(...temps), max: Math.max(...temps), feels: median(R.map((r) => r.feels)),
+    pop: median(R.map((r) => r.pop)), gust, wet: wet.length, code, isDay, level, flag,
+  };
 }
-const LEVEL_RANK = { good: 0, warn: 1, serious: 2, critical: 3 };
-const LEVEL_COLOR = { good: 'var(--good)', warn: 'var(--warn)', serious: 'var(--serious)', critical: 'var(--critical)' };
 
-function routeSetupHTML() {
-  const msg = route.length === 1
-    ? `Your drive starts at <b>${esc(route[0].name)}</b>. Add at least one more stop to see conditions along the way.`
-    : 'Add the towns along a drive you make often. Ensemble will check the weather at each stop for the time you’d reach it.';
-  return `<div class="card"><div class="card__title">${ico('route')}Plan a drive</div>
-    <p class="muted" style="font-size:14.5px;line-height:1.45;margin-bottom:12px">${msg}</p>
-    <button class="btn btn--ghost" style="max-width:none" data-action="route-edit">${route.length ? 'Edit stops' : 'Add stops'}</button></div>`;
+function glanceSetupHTML() {
+  return `<div class="card"><div class="card__title">${ico('pin')}At a glance</div>
+    <p class="muted" style="font-size:14.5px;line-height:1.45;margin-bottom:12px">Pin a few places you check often to see the weather there right now, side by side, without switching locations.</p>
+    <button class="btn btn--ghost" style="max-width:none" data-action="glance-edit">Add places</button></div>`;
 }
-function routeHTML() {
-  if (route.length < 2) return '';
-  const stops = routeUI.reversed ? [...route].reverse() : route;
-  const datas = routeData && routeData.key === routeKey() ? (routeUI.reversed ? [...routeData.stops].reverse() : routeData.stops) : null;
-  const end = (p) => p.area || p.name;
-  const title = `${end(stops[0])} → ${end(stops[stops.length - 1])}`;
-  const opts = [[0, 'Now'], [1, '+1h'], [2, '+2h'], [4, '+4h'], ['am', '6 AM']];
-  const totalMin = Math.round(stops.slice(1).reduce((m, p, i) => m + (haversineKm(stops[i], p) * 1.3) / Math.min(stops[i].kmh || 90, p.kmh || 90) * 60, 0));
-  const seg = opts.map(([v, l]) => `<button class="${routeUI.depart === v ? 'is-on' : ''}" data-action="route-depart" data-v="${v}">${l}</button>`).join('');
-  const head = `<div class="card__title">${ico('route')}${esc(title)}<span class="spacer" style="display:flex;gap:14px;white-space:nowrap;flex:none"><button class="link-btn" style="font-size:13px;min-height:0" data-action="route-flip" aria-label="Reverse direction">⇄ ${routeUI.reversed ? 'Outbound' : 'Return'}</button><button class="link-btn" style="font-size:13px;min-height:0" data-action="route-edit">Edit</button></span></div>
-    <div class="controls"><div class="seg">${seg}</div></div>`;
-  if (!datas) {
-    return `<div class="card route">${head}<div class="skel" style="height:${stops.length * 64}px"></div></div>`;
-  }
-  const rtz = datas.find((d) => d.tz)?.tz || 'America/Los_Angeles';
-  const clock = (ms) => new Intl.DateTimeFormat('en-US', { timeZone: rtz, hour: 'numeric', minute: '2-digit' }).format(ms);
-  let t = departTime();
-  const rows = [];
-  let worst = null;
-  stops.forEach((p, i) => {
-    if (i > 0) {
-      const km = haversineKm(stops[i - 1], p) * 1.3;
-      // leg speed: use the slower of the two ends' hints (town streets vs highway)
-      const kmh = Math.min(stops[i - 1].kmh || 90, p.kmh || 90);
-      t += (km / kmh) * HOUR;
+function glanceHTML() {
+  if (!glance.length) return '';
+  const now = Date.now();
+  const head = `<div class="card__title">${ico('pin')}At a glance<span class="spacer" style="display:flex;gap:14px;white-space:nowrap;flex:none"><span>Now · ${esc(clockLabel(now))}</span><button class="link-btn" style="font-size:13px;min-height:0" data-action="glance-edit">Edit</button></span></div>`;
+  const ok = glanceData && glanceData.key === glanceKey() && glanceData.stops;
+  if (!ok) {
+    if (glanceData && glanceData.key === glanceKey() && glanceData.error) {
+      return `<div class="card">${head}<p class="muted small" style="margin-bottom:10px">Couldn’t load: ${esc(glanceData.error)}</p><button class="btn btn--ghost" style="max-width:none" data-action="glance-retry">Try again</button></div>`;
     }
-    const d = datas[i];
-    if (!d || d.error) { rows.push(`<div class="stop"><div class="stop__main"><div class="stop__name">${esc(p.name)}</div><div class="stop__sub err">${esc(d?.error || 'No data')}</div></div></div>`); return; }
-    const rep = stopReport(d, t);
-    if (!rep) return;
-    if (!worst || LEVEL_RANK[rep.level] > LEVEL_RANK[worst.rep.level]) worst = { p, rep, t };
-    const isDay = (() => { const h = parseInt(new Intl.DateTimeFormat('en-US', { timeZone: rtz, hour: 'numeric', hourCycle: 'h23' }).format(t), 10); return h >= 7 && h < 17; })();
+    return `<div class="card">${head}<div class="skel" style="height:${glance.length * 66}px"></div></div>`;
+  }
+  const rows = glance.map((p, i) => {
+    const d = glanceData.stops[i];
+    const name = `<div class="glance__name">${esc(p.name)}</div>`;
+    if (!d || d.error) return `<button class="glance" data-action="glance-go" data-i="${i}"><div>${name}<div class="glance__sub err">${esc(d?.error || 'No data')}</div></div></button>`;
+    const rep = glanceNow(d, now);
+    if (!rep) return `<button class="glance" data-action="glance-go" data-i="${i}"><div>${name}<div class="glance__sub">No forecast for this hour yet</div></div></button>`;
+    const label = rep.flag || condLabel(rep.code, rep.isDay);
+    const bits = [];
+    if (isNum(rep.pop)) bits.push(`${Math.round(rep.pop)}% chance`);
+    const extra = [rep.wet ? `${rep.wet} of ${rep.n} wet` : `${rep.n === 1 ? 'dry' : `all ${rep.n} dry`}`];
+    if (isNum(rep.feels) && Math.abs(rep.feels - rep.med) >= 1.5) extra.push(`feels ${fT(rep.feels)}`);
+    if (isNum(rep.gust) && rep.gust >= 30) extra.push(`gusts ${fWind(rep.gust)} ${U.windU()}`);
     const dots = rep.at.map(({ id, r }) => {
       const s = SRC[id]; const w = (isNum(r.precip) && r.precip >= 0.1) || isWetCode(r.code);
       return `<i title="${esc(s.name)}" style="${w ? `background:${s.color}` : `box-shadow:inset 0 0 0 1.5px ${s.color}`}"></i>`;
     }).join('');
-    const qi = QUICK.findIndex((q) => Math.abs(q.lat - p.lat) < 1e-3 && Math.abs(q.lon - p.lon) < 1e-3);
-    rows.push(`<button class="stop" data-action="route-go" data-i="${routeUI.reversed ? route.length - 1 - i : i}">
-      <div class="stop__rail"><span class="stop__pin" style="border-color:${LEVEL_COLOR[rep.level]}"></span></div>
-      <div class="stop__main">
-        <div class="stop__name">${esc(p.name)} <span class="faint small">${i === 0 ? 'leave' : '≈'} ${clock(t)}</span></div>
-        <div class="stop__status"><span class="status"><i style="background:${LEVEL_COLOR[rep.level]}"></i>${esc(rep.label)}</span> <span class="faint small">· ${esc(rep.detail)}</span></div>
-        <div class="stop__sub"><span class="stop__dots" aria-label="Filled dot = that model shows precipitation">${dots}</span>${isNum(d.elevation) ? `${fElev(d.elevation)} ${U.elevU()}` : ''}${p.admin1 && p.admin1.includes('·') ? ` · ${esc(p.admin1.split('·')[1].trim())}` : ''}</div>
+    return `<button class="glance" data-action="glance-go" data-i="${i}">
+      <div class="glance__main">
+        ${name}
+        <div class="glance__status"><span class="status"><i style="background:${LEVEL_COLOR[rep.level]}"></i>${esc(label)}</span> ${bits.length ? `<span class="faint small">· ${esc(bits.join(' · '))}</span>` : ''}</div>
+        <div class="glance__sub"><span class="stop__dots" aria-label="Filled dot = that model shows precipitation">${dots}</span>${esc(extra.join(' · '))}</div>
       </div>
-      <div class="stop__wx">${wxIcon(rep.code, isDay)}<div class="stop__temp tnum">${fT(rep.med)}</div><div class="faint small tnum">${rep.n > 1 ? `${fT(rep.min)}–${fT(rep.max)}` : ''}</div></div>
-    </button>`);
-  });
-  const summary = worst && worst.rep.level !== 'good'
-    ? `<p class="route__sum" style="border-color:${LEVEL_COLOR[worst.rep.level]}"><b>${esc(worst.rep.label)}</b> near ${esc(worst.p.name)} around ${clock(worst.t)} — ${esc(worst.rep.detail)}.</p>`
-    : `<p class="route__sum" style="border-color:var(--good)"><b>No weather problems expected</b> along the drive at that time.</p>`;
-  return `<div class="card route">${head}${summary}${rows.join('')}
-    <p class="hint" style="margin:8px 0 0">≈ ${totalMin} min drive. Each stop is checked at about the time you’d reach it. Dots are the models (filled = shows precipitation). Road surface can be icier than the air suggests — check <a href="https://511.idaho.gov/" target="_blank" rel="noopener" style="color:#64b5ff">Idaho 511</a> and <a href="https://wsdot.com/travel/real-time/map/" target="_blank" rel="noopener" style="color:#64b5ff">WSDOT</a> before you go.</p></div>`;
+      <div class="glance__wx">${wxIcon(rep.code, rep.isDay)}<div class="glance__temp tnum">${fT(rep.med)}</div><div class="faint small tnum">${rep.n > 1 ? rangeTxt(rep.min, rep.max, fT) : ''}</div></div>
+    </button>`;
+  }).join('');
+  const stale = glanceData.error ? ` Couldn’t refresh just now (${esc(glanceData.error)}), so these use the forecast from ${esc(clockLabel(glanceData.ts))}.` : '';
+  return `<div class="card">${head}${rows}
+    <p class="hint" style="margin:8px 0 0">Median of the models for the current hour; the small range is lowest to highest. Dots are the models (filled = precipitation now). Tap a place for its full forecast.${stale}</p></div>`;
 }
 
-function renderRouteSheet() {
+function renderGlanceSheet() {
   const near = (a, b) => Math.abs(a.lat - b.lat) < 1e-3 && Math.abs(a.lon - b.lon) < 1e-3;
-  const inRoute = (p) => route.some((r) => near(r, p));
-  const candidates = [...state.places, ...QUICK].filter((p, i, a) => !inRoute(p) && a.findIndex((q) => near(q, p)) === i);
+  const inList = (p) => glance.some((r) => near(r, p));
+  const candidates = [...state.places, ...QUICK].filter((p, i, a) => !inList(p) && a.findIndex((q) => near(q, p)) === i);
   const btn = (act, i, label, svgPath, dis) => `<button class="list-item__del" data-action="${act}" data-i="${i}" aria-label="${label}" ${dis ? 'disabled style="opacity:.25"' : ''}><svg viewBox="0 0 24 24" width="18" height="18"><path d="${svgPath}" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg></button>`;
-  $('#routeStops').innerHTML = route.length
-    ? `<div class="list">${route.map((p, i) => `<div class="list-item"><div class="list-item__main"><div class="list-item__name">${i + 1}. ${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div>
-      ${btn('route-up', i, 'Move up', 'M6 15l6-6 6 6', i === 0)}${btn('route-down', i, 'Move down', 'M6 9l6 6 6-6', i === route.length - 1)}${btn('route-del', i, 'Remove', 'M6 6l12 12M18 6L6 18', false)}</div>`).join('')}</div>
-      <button class="link-btn" style="font-size:15px;margin-top:6px" data-action="route-clear">Clear all stops</button>`
-    : '<div class="empty">No stops yet. Search below or tap a place to add your starting point.</div>';
-  $('#routeCands').innerHTML = candidates.map((p) => `<button class="list-item" data-action="route-add" data-lat="${p.lat}" data-lon="${p.lon}"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div><span class="plus">+</span></button>`).join('');
+  $('#glanceList').innerHTML = glance.length
+    ? `<div class="list">${glance.map((p, i) => `<div class="list-item"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div>
+      ${btn('glance-up', i, 'Move up', 'M6 15l6-6 6 6', i === 0)}${btn('glance-down', i, 'Move down', 'M6 9l6 6 6-6', i === glance.length - 1)}${btn('glance-del', i, 'Remove', 'M6 6l12 12M18 6L6 18', false)}</div>`).join('')}</div>
+      <button class="link-btn" style="font-size:15px;margin-top:6px" data-action="glance-clear">Remove all</button>`
+    : '<div class="empty">No places yet. Search below or tap a place to add it.</div>';
+  const full = glance.length >= GLANCE_MAX;
+  $('#glanceAddLabel').textContent = full ? `Add a place (up to ${GLANCE_MAX})` : 'Add a place';
+  $('#glanceCands').innerHTML = full ? '' : candidates.map((p) => `<button class="list-item" data-action="glance-add" data-lat="${p.lat}" data-lon="${p.lon}"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div><span class="plus">+</span></button>`).join('');
 }
-let routeResults = [], routeSearchSeq = 0, routeSearchTimer = null;
-async function routeSearch(qRaw) {
-  const q = qRaw.trim(), box = $('#routeResults');
-  if (q.length < 2) { box.innerHTML = ''; routeResults = []; return; }
+let glanceResults = [], glanceSearchSeq = 0, glanceSearchTimer = null;
+async function glanceSearch(qRaw) {
+  const q = qRaw.trim(), box = $('#glanceResults');
+  if (q.length < 2) { box.innerHTML = ''; glanceResults = []; return; }
   const coord = q.match(/^\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*$/);
   if (coord) {
-    routeResults = [{ name: `${(+coord[1]).toFixed(4)}, ${(+coord[2]).toFixed(4)}`, admin1: 'Coordinates', country: '', cc: '', lat: +coord[1], lon: +coord[2], tz: null }];
+    glanceResults = [{ name: `${(+coord[1]).toFixed(4)}, ${(+coord[2]).toFixed(4)}`, admin1: 'Coordinates', country: '', cc: '', lat: +coord[1], lon: +coord[2], tz: null }];
   } else {
     const parts = q.split(',').map((x) => x.trim()).filter(Boolean);
-    const seq = ++routeSearchSeq;
+    const seq = ++glanceSearchSeq;
     box.innerHTML = '<div class="empty">Searching…</div>';
     try {
-      const j = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(parts[0])}&count=30&language=en&format=json`);
-      if (seq !== routeSearchSeq) return;
+      const j = await getJSON(`https://geocoding-api.open-meteo.com/v1/search?name=${encodeURIComponent(parts[0])}&count=30&language=en&format=json`, { ttl: HOUR, sticky: true });
+      if (seq !== glanceSearchSeq) return;
       let res = j.results || [];
       const quals = parts.slice(1);
       if (quals.length) {
@@ -2130,45 +2258,53 @@ async function routeSearch(qRaw) {
         const best = Math.max(0, ...scored.map((x) => x.s));
         if (best > 0) res = scored.filter((x) => x.s === best).map((x) => x.r);
       }
-      routeResults = res.slice(0, 8).map((r) => ({ name: r.name, admin1: r.admin1 || '', country: r.country || '', cc: r.country_code || '', lat: r.latitude, lon: r.longitude, tz: r.timezone || null }));
+      glanceResults = res.slice(0, 8).map((r) => ({ name: r.name, admin1: r.admin1 || '', country: r.country || '', cc: r.country_code || '', lat: r.latitude, lon: r.longitude, tz: r.timezone || null }));
     } catch (e) {
-      if (seq === routeSearchSeq) box.innerHTML = `<div class="empty">Search failed: ${esc(e.message)}</div>`;
+      if (seq === glanceSearchSeq) box.innerHTML = `<div class="empty">Search failed: ${esc(e.message)}</div>`;
       return;
     }
   }
-  box.innerHTML = routeResults.length
-    ? routeResults.map((p, i) => `<button class="list-item" data-action="route-add-res" data-i="${i}"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div><span class="plus">+</span></button>`).join('')
+  box.innerHTML = glanceResults.length
+    ? glanceResults.map((p, i) => `<button class="list-item" data-action="glance-add-res" data-i="${i}"><div class="list-item__main"><div class="list-item__name">${esc(p.name)}</div><div class="list-item__sub">${esc([p.admin1, p.country].filter(Boolean).join(', '))}</div></div><span class="plus">+</span></button>`).join('')
     : '<div class="empty">No matches. Try “Town, State”.</div>';
 }
-function routeAction(a, el) {
+function glanceAdd(p) {
+  if (glance.length >= GLANCE_MAX) { toast(`Up to ${GLANCE_MAX} places`); return; }
+  glance.push({ name: p.name, admin1: p.admin1 || '', country: p.country || '', cc: p.cc || '', lat: p.lat, lon: p.lon, tz: p.tz || null });
+  saveGlance(); renderGlanceSheet();
+}
+function glanceAction(a, el) {
   const i = +el.dataset.i;
   switch (a) {
-    case 'route-depart': routeUI.depart = el.dataset.v === 'am' ? 'am' : +el.dataset.v; render(); return true;
-    case 'route-flip': routeUI.reversed = !routeUI.reversed; render(); return true;
-    case 'route-edit': $('#routeSearch').value = ''; $('#routeResults').innerHTML = ''; renderRouteSheet(); openSheet('#sheetRoute'); return true;
-    case 'route-go': choosePlace({ ...route[i] }); return true;
-    case 'route-up': if (i > 0) { [route[i - 1], route[i]] = [route[i], route[i - 1]]; saveRoute(); renderRouteSheet(); } return true;
-    case 'route-down': if (i < route.length - 1) { [route[i + 1], route[i]] = [route[i], route[i + 1]]; saveRoute(); renderRouteSheet(); } return true;
-    case 'route-del': route.splice(i, 1); saveRoute(); renderRouteSheet(); return true;
-    case 'route-clear': if (confirm('Remove all stops from your route?')) { route = []; saveRoute(); renderRouteSheet(); } return true;
-    case 'route-add-res': {
-      const p = routeResults[i];
-      if (p) { route.push({ ...p }); saveRoute(); renderRouteSheet(); $('#routeSearch').value = ''; $('#routeResults').innerHTML = ''; routeResults = []; }
+    case 'glance-edit': $('#glanceSearch').value = ''; $('#glanceResults').innerHTML = ''; renderGlanceSheet(); openSheet('#sheetGlance'); return true;
+    case 'glance-go': if (glance[i]) choosePlace({ ...glance[i] }); return true;
+    case 'glance-retry': loadGlance(true); renderSoon(0); return true;
+    case 'glance-up': if (i > 0) { [glance[i - 1], glance[i]] = [glance[i], glance[i - 1]]; saveGlance(); renderGlanceSheet(); } return true;
+    case 'glance-down': if (i < glance.length - 1) { [glance[i + 1], glance[i]] = [glance[i], glance[i + 1]]; saveGlance(); renderGlanceSheet(); } return true;
+    case 'glance-del': glance.splice(i, 1); saveGlance(); renderGlanceSheet(); return true;
+    case 'glance-clear': if (confirm('Remove all places from this list?')) { glance = []; saveGlance(); renderGlanceSheet(); } return true;
+    case 'glance-add-res': {
+      const p = glanceResults[i];
+      if (p) { glanceAdd(p); $('#glanceSearch').value = ''; $('#glanceResults').innerHTML = ''; glanceResults = []; }
       return true;
     }
-    case 'route-add': {
+    case 'glance-add': {
       const lat = +el.dataset.lat, lon = +el.dataset.lon;
       const p = [...state.places, ...QUICK].find((q) => Math.abs(q.lat - lat) < 1e-6 && Math.abs(q.lon - lon) < 1e-6);
-      if (p) { route.push({ name: p.name, admin1: p.admin1, country: p.country, cc: p.cc, lat: p.lat, lon: p.lon, tz: p.tz }); saveRoute(); renderRouteSheet(); }
+      if (p) glanceAdd(p);
       return true;
     }
     default: return false;
   }
 }
-$('#routeSearch').addEventListener('input', (e) => { clearTimeout(routeSearchTimer); routeSearchTimer = setTimeout(() => routeSearch(e.target.value), 280); });
-// reload the route after editing
-new MutationObserver(() => { if ($('#sheetRoute').hidden && !routeData) { if (route.length >= 2) loadRoute(true); else render(); } })
-  .observe($('#sheetRoute'), { attributes: true, attributeFilter: ['hidden'] });
+$('#glanceSearch').addEventListener('input', (e) => { clearTimeout(glanceSearchTimer); glanceSearchTimer = setTimeout(() => glanceSearch(e.target.value), 280); });
+// reload the list after editing
+new MutationObserver(() => {
+  if (!$('#sheetGlance').hidden || !glanceDirty) return;
+  glanceDirty = false;
+  loadGlance(true);
+  render();
+}).observe($('#sheetGlance'), { attributes: true, attributeFilter: ['hidden'] });
 
 /* -------------------------------------------------------------------- map
    A small built-in map (no outside library): USGS topo base, NWS NEXRAD
@@ -2377,7 +2513,7 @@ async function loadForecastGrid(grid, modelId) {
   if (fcCache[k] && Date.now() - fcCache[k].ts < HOUR) return fcCache[k];
   const model = MAP_MODELS.find((m) => m[0] === modelId)[1];
   const url = `https://api.open-meteo.com/v1/forecast?latitude=${grid.lats.join(',')}&longitude=${grid.lons.join(',')}&models=${model}&hourly=precipitation,snowfall&timezone=auto&timeformat=unixtime&forecast_days=3`;
-  const j = await getJSON(url, { retries: 1, timeout: 25000 });
+  const j = await getJSON(url, { timeout: 25000, maxWait: 8000 });
   const arr = Array.isArray(j) ? j : [j];
   const now = Date.now();
   const times = (arr[0].hourly.time || []).map((t) => t * 1000);
@@ -2423,7 +2559,8 @@ function fcLegend() { return '<span class="lg lg--rain"></span><span class="fain
 
 function mapPoints(mainPlace) {
   const pts = [];
-  if (route.length >= 2) route.forEach((p) => pts.push({ lat: p.lat, lon: p.lon, label: p.name }));
+  const same = (p) => mainPlace && Math.abs(p.lat - mainPlace.lat) < 1e-3 && Math.abs(p.lon - mainPlace.lon) < 1e-3;
+  glance.forEach((p) => { if (!same(p)) pts.push({ lat: p.lat, lon: p.lon, label: p.name }); });
   if (mainPlace) pts.push({ lat: mainPlace.lat, lon: mainPlace.lon, label: mainPlace.name, main: true });
   return pts;
 }
@@ -2440,14 +2577,13 @@ async function mountInlineMap() {
   }
   slot.replaceWith(inlineEl);
   const radar = radarOK();
-  const key = `${c4(state.place.lat)},${c4(state.place.lon)}|${routeKey()}|${radar}|${radarBucket()}`;
+  const key = `${c4(state.place.lat)},${c4(state.place.lon)}|${glanceCoords()}|${radar}|${radarBucket()}`;
   if (key === inlineKey && mapInline) { mapInline.draw(); return; }
   inlineKey = key;
   if (mapInline && mapInline.ro) mapInline.ro.disconnect();
   mapInline = new MapView(inlineEl, { lat: state.place.lat, lon: state.place.lon, zoom: 7 });
   mapInline.mode = radar ? 'radar' : 'fc';
   mapInline.points = mapPoints(state.place);
-  mapInline.line = route.length >= 2 ? route : [];
   mapInline.draw();
   if (!radar) {
     try {
@@ -2473,7 +2609,6 @@ function openMap() {
     const pk = `${c4(state.place.lat)},${c4(state.place.lon)}`;
     if (mapFull.placeKey !== pk) { fcGrid = null; mapFull.placeKey = pk; $('#mapHere').hidden = true; }
     mapFull.points = mapPoints(state.place);
-    mapFull.line = route.length >= 2 ? route : [];
     mapFull.minZ = mapUI.mode === 'fc' ? 7 : 4;
     if (mapFull.z < mapFull.minZ) mapFull.z = mapFull.minZ;
     renderMapControls();
@@ -2591,7 +2726,7 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
 }
 (function boot() {
   if (!state.place) { renderWelcome(); return; }
-  loadRoute();
+  loadGlance();
   TZ = state.place.tz || deviceTZ;
   const cache = LS.get('wx.cache', null);
   const key = `${c4(state.place.lat)},${c4(state.place.lon)}`;
