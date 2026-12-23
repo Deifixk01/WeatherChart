@@ -1540,15 +1540,15 @@ function snowTotals(M, hours) {
   return { per, med: median(vals), min: Math.min(...vals), max: Math.max(...vals), n: vals.length };
 }
 function snowHTML(M) {
-  const windows = [[24, 'Next 24h'], [48, '48h'], [120, '5 days'], [240, '10 days']];
+  const windows = [[24, '24 hrs'], [48, '48 hrs'], [120, '5 days'], [240, '10 days']];
   const T = windows.map(([h]) => snowTotals(M, h));
   const maxAny = Math.max(0, ...T.filter(Boolean).map((t) => t.max));
   if (maxAny < 0.5) return '';
   const srcs = M.active.filter((s) => T.some((t) => t && s.id in t.per));
   const cell = (t, id) => (t && id in t.per ? fSnow(t.per[id]) : '<span class="faint">—</span>');
   const rows = srcs.map((s) => `<tr><td><span class="nm"><span class="swatch${s.dash ? ' swatch--dash' : ''}" style="background:${s.color};color:${s.color};width:12px"></span>${esc(s.name)}</span></td>${T.map((t) => `<td>${cell(t, s.id)}</td>`).join('')}</tr>`).join('');
-  const med = `<tr class="cons"><td>Median</td>${T.map((t) => `<td>${t ? fSnow(t.med) : '—'}</td>`).join('')}</tr>`;
-  const rng = `<tr class="spread"><td>Range</td>${T.map((t) => `<td>${t && t.n > 1 ? fSnow(t.min) + '–' + fSnow(t.max) : ''}</td>`).join('')}</tr>`;
+  // headline for each period: the middle value large, the lowest–highest under it
+  const head = T.map((t, i) => `<div class="snow__c"><div class="snow__w">${windows[i][1]}</div><div class="snow__v tnum">${t ? fSnow(t.med, true) : '—'}</div><div class="snow__r tnum">${t && t.n > 1 ? rangeTxt(t.min, t.max, fSnow) : '&nbsp;'}</div></div>`).join('');
   // freezing level now (models) and NWS snow level
   const frz = M.stat(0, 'frz');
   const nwsLvl = M.series.nws ? M.series.nws.slice(0, 24).map((r) => r && r.snowLevel).filter(isNum) : [];
@@ -1557,8 +1557,10 @@ function snowHTML(M) {
   if (nwsLvl.length) notes.push(`NWS snow level next 24h ${rangeTxt(Math.min(...nwsLvl), Math.max(...nwsLvl), fElev)} ${U.elevU()}`);
   const elev = state.data.base?.elevation;
   if (isNum(elev)) notes.push(`this location sits at ${fElev(elev)} ${U.elevU()}`);
-  return `<div class="card"><div class="card__title">${ico('snow')}Snow outlook<span class="spacer">${U.snowU()} · totals</span></div>
-    <table class="dtable"><thead><tr><th>Source</th>${windows.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>${rows}${med}${rng}</tbody></table>
+  return `<div class="card"><div class="card__title">${ico('snow')}Snow outlook<span class="spacer">${imperial() ? 'inches' : 'cm'}</span></div>
+    <div class="snow">${head}</div>
+    <p class="hint" style="margin:8px 0 12px">Large number: the middle of all sources. Below it: lowest to highest.</p>
+    <table class="dtable dtable--snow"><thead><tr><th>Source</th>${['24h', '48h', '5d', '10d'].map((l) => `<th>${l}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table>
     ${notes.length ? `<p class="insight">${esc(notes.join(' · '))}. Snow falls above roughly 1,000 ft below the freezing level.</p>` : ''}
     <p class="hint" style="margin:6px 0 0">Each source’s own snowfall total. “—” means that source doesn’t forecast snow amounts or doesn’t reach that far. MET Norway gives no snow totals.</p>${T[0] && T[0].med >= 0.5 ? roadsHTML(state.place) : ''}</div>`;
 }
