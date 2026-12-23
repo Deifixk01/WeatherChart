@@ -325,6 +325,7 @@ const isOMHost = (h) => /(^|\.)open-meteo\.com$/.test(h);
 
 const lanes = {};
 function lane(host) {
+  if (/-runs-api\.open-meteo\.com$/.test(host)) host = 'api.open-meteo.com'; // archives share the forecast queue
   const max = isOMHost(host) ? 2 : 3;
   return (lanes[host] ||= { active: 0, queue: [], last: 0, pausedUntil: 0, timer: null, max, normalMax: max, slowUntil: 0 });
 }
@@ -572,7 +573,7 @@ async function fetchAlerts(loc) {
 }
 
 async function fetchAFD(loc) {
-  const p = await getJSON(`https://api.weather.gov/points/${c4(loc.lat)},${c4(loc.lon)}`, { ttl: 24 * HOUR, sticky: true });
+  const p = await nwsPoint(loc);
   const office = p.properties?.cwa;
   if (!office) return null;
   const list = await getJSON(`https://api.weather.gov/products/types/AFD/locations/${office}`, { ttl: 15 * 60e3 });
@@ -599,7 +600,7 @@ function parseAFD(text) {
 }
 
 async function fetchNWS(loc) {
-  const p = await getJSON(`https://api.weather.gov/points/${c4(loc.lat)},${c4(loc.lon)}`, { ttl: 24 * HOUR, sticky: true });
+  const p = await nwsPoint(loc);
   const pr = p.properties;
   const [hf, df, gd] = await Promise.all([
     getJSON(pr.forecastHourly, { retries: 2, ttl: 10 * 60e3 }),
@@ -760,7 +761,7 @@ const state = {
   places: LS.get('wx.places', []),
   data: null,
   model: null,
-  ui: { metric: 'temp', range: 48, focus: null, gridMode: 'val', scrub: 0, daySheet: null, dayMetric: 'temp', openAlerts: {} },
+  ui: { metric: 'temp', range: 48, focus: null, gridMode: 'val', scrub: 0, daySheet: null, dayMetric: 'temp', openAlerts: {}, glanceOpen: null, openGA: {} },
   loading: false,
 };
 let loadToken = 0;
@@ -788,9 +789,10 @@ async function load(place, { keepOld = false, manual = false, fresh = false } = 
   state.place = place;
   LS.set('wx.place', place);
   TZ = place.tz || deviceTZ;
-  state.data = { key: `${c4(place.lat)},${c4(place.lon)}`, ts: Date.now(), base: null, aq: null, alerts: null, src: {}, status: {} };
+  state.data = { key: placeKey(place), ts: Date.now(), base: null, aq: null, alerts: null, obs: null, src: {}, status: {} };
+  attachExtras(place, state.data);
   if (keepOld && samePlace && old) { // keep previous values on screen while refreshing
-    Object.assign(state.data, { base: old.base, aq: old.aq, alerts: old.alerts, afd: old.afd, src: { ...old.src }, status: { ...old.status } });
+    Object.assign(state.data, { base: old.base, aq: old.aq, alerts: old.alerts, afd: old.afd, obs: old.obs, src: { ...old.src }, status: { ...old.status } });
   }
   const D = state.data;
   state.loading = true;
@@ -798,7 +800,8 @@ async function load(place, { keepOld = false, manual = false, fresh = false } = 
   renderSoon(0);
 
   // Order matters: the queue sends these a couple at a time, most important first.
-  const jobs = [runBase(place, token, D)];
+  const baseJob = runBase(place, token, D);
+  const jobs = [baseJob];
   loadGlance(manual || fresh);
   for (const s of SOURCES) {
     if (!settings.enabled[s.id]) { D.status[s.id] = { state: 'off' }; delete D.src[s.id]; continue; }
@@ -807,6 +810,8 @@ async function load(place, { keepOld = false, manual = false, fresh = false } = 
     jobs.push(runSource(s, place, token, D));
   }
   if (!place.cc || isUS(place)) {
+    // the place's elevation (from the base forecast) helps pick a comparable station
+    jobs.push(baseJob.then(() => fetchObs(place, D.base?.elevation)).then((o) => { if (token === loadToken) { D.obs = o; renderSoon(); } }).catch(() => {}));
     jobs.push(fetchAlerts(place).then((a) => { if (token === loadToken) { D.alerts = a; renderSoon(); } }).catch(() => {}));
     jobs.push(fetchAFD(place).then((a) => { if (token === loadToken) { D.afd = a; renderSoon(); } }).catch(() => {}));
   }
@@ -819,6 +824,7 @@ async function load(place, { keepOld = false, manual = false, fresh = false } = 
   D.ts = Date.now();
   renderSoon(0);
   if (D.base) LS.set('wx.cache', D);
+  loadExtras(token);
   // If a server said "too many requests", try those sources once more in a little while.
   if (failedSources(D, true).length || (D.baseBusy && !D.base)) {
     setTimeout(() => { if (token === loadToken && !state.loading) retryFailed(token); }, 25e3);
@@ -869,6 +875,343 @@ async function retryFailed(token) {
   state.loading = false; setSpinning(false);
   renderSoon(0);
   if (D.base) LS.set('wx.cache', D);
+}
+
+/* ------------------------------------------------------- measured conditions
+   Real readings from the nearest National Weather Service station (US only). */
+const nwsPoint = (loc) => getJSON(`https://api.weather.gov/points/${c4(loc.lat)},${c4(loc.lon)}`, { ttl: 24 * HOUR, sticky: true });
+function haversineKm(a, b) {
+  const R = 6371, r = Math.PI / 180;
+  const dLat = (b.lat - a.lat) * r, dLon = (b.lon - a.lon) * r;
+  const x = Math.sin(dLat / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(x));
+}
+const fDist = (km) => (imperial() ? `${Math.max(1, Math.round(km / 1.609344))} mi` : `${Math.max(1, Math.round(km))} km`);
+
+// Stations near a place, best match first. A station at a very different height
+// reads very different weather, so 100 m of height counts like 2 km of distance.
+async function nearbyStations(loc, elev) {
+  const p = await nwsPoint(loc);
+  const url = p.properties?.observationStations;
+  if (!url) return [];
+  const j = await getJSON(url, { ttl: 24 * HOUR, sticky: true });
+  return (j.features || []).map((f) => {
+    const [lon, lat] = f.geometry?.coordinates || [];
+    const st = { id: f.properties?.stationIdentifier, name: f.properties?.name || f.properties?.stationIdentifier, lat, lon, elev: f.properties?.elevation?.value ?? null };
+    st.km = isNum(lat) && isNum(lon) ? haversineKm(loc, st) : Infinity;
+    st.dz = isNum(elev) && isNum(st.elev) ? st.elev - elev : null;
+    return st;
+  }).filter((s) => s.id && s.km <= 60).sort((a, b) => (a.km + Math.abs(a.dz ?? 0) / 50) - (b.km + Math.abs(b.dz ?? 0) / 50));
+}
+// good enough to judge the models by?
+const stationFits = (st) => st.km <= 35 && Math.abs(st.dz ?? 0) <= 250;
+// NWS quality flags: X = rejected, Q = questioned, B = judged bad
+const obsVal = (o) => (o && isNum(o.value) && !/^[XQB]$/.test(o.qualityControl || '') ? o.value : null);
+function obsTemp(o) { const v = obsVal(o); return v == null ? null : /degF/.test(o.unitCode || '') ? (v - 32) * 5 / 9 : v; }
+function obsWind(o) { const v = obsVal(o); return v == null ? null : /m_s-1/.test(o.unitCode || '') ? v * 3.6 : v; }
+
+async function fetchObs(loc, elev) {
+  const stations = await nearbyStations(loc, elev);
+  for (const st of stations.slice(0, 4)) {
+    let j;
+    try { j = await getJSON(`https://api.weather.gov/stations/${encodeURIComponent(st.id)}/observations/latest`, { ttl: 4 * 60e3 }); }
+    catch (e) { if (e.status === 429) throw e; continue; }
+    const p = j.properties || {}, temp = obsTemp(p.temperature), t = Date.parse(p.timestamp);
+    if (temp == null || !isNum(t) || Date.now() - t > 100 * 60e3) continue;
+    const wind = obsWind(p.windSpeed), rh = obsVal(p.relativeHumidity);
+    return { st, t, temp, wind, rh, gust: obsWind(p.windGust), dir: obsVal(p.windDirection), text: p.textDescription || '' };
+  }
+  return null;
+}
+// a source's temperature at an exact time, between its hourly values
+function tempAt(hourly, t) {
+  let a = null, b = null;
+  for (const h of hourly) {
+    if (!isNum(h.temp)) continue;
+    if (h.t <= t && (!a || h.t > a.t)) a = h;
+    if (h.t >= t && (!b || h.t < b.t)) b = h;
+  }
+  if (a && b) return b.t === a.t ? a.temp : b.t - a.t > 6 * HOUR ? null : a.temp + ((b.temp - a.temp) * (t - a.t)) / (b.t - a.t);
+  const c = a || b;
+  return c && Math.abs(c.t - t) <= HOUR ? c.temp : null;
+}
+const obsFresh = (o) => o && Date.now() - o.t < 2 * HOUR;
+function obsLineHTML() {
+  const o = state.data.obs;
+  if (!obsFresh(o)) return '';
+  return `<div class="hero__obs"><b>Measured ${fT(o.temp)}</b> at ${esc(clockLabel(o.t))} · ${esc(o.st.name)} (${fDist(o.st.km).replace(' ', '&nbsp;')})</div>`;
+}
+const fDelta1 = (d) => { const v = Math.abs(U.tdelta(d)); return (v < 9.95 ? v.toFixed(1) : String(Math.round(v))) + '°'; };
+function obsHTML(M) {
+  const o = state.data.obs;
+  if (!obsFresh(o)) return '';
+  const bits = [];
+  if (o.text) bits.push(o.text);
+  if (isNum(o.wind)) bits.push(o.wind < 1 ? 'calm' : `wind ${isNum(o.dir) ? degToCard(o.dir) + ' ' : ''}${fWind(o.wind)} ${U.windU()}${isNum(o.gust) && o.gust > o.wind ? `, gusts ${fWind(o.gust)}` : ''}`);
+  if (isNum(o.rh)) bits.push(`humidity ${Math.round(o.rh)}%`);
+  let body = '';
+  if (stationFits(o.st)) {
+    const rows = M.active.map((s) => ({ s, v: tempAt(state.data.src[s.id].hourly, o.t) })).filter((r) => isNum(r.v))
+      .map((r) => ({ ...r, d: r.v - o.temp })).sort((a, b) => Math.abs(a.d) - Math.abs(b.d));
+    if (rows.length) {
+      const max = Math.max(3, ...rows.map((r) => Math.abs(r.d)));
+      body = `<div class="miss">${rows.map(({ s, v, d }) => {
+        const w = (Math.abs(d) / max) * 50, exact = Math.abs(U.tdelta(d)) < 0.5;
+        return `<div class="miss__row"><span class="miss__n">${esc(s.name)}</span><span class="miss__bar"><i style="${d < 0 ? 'right' : 'left'}:50%;width:${Math.max(1, w).toFixed(1)}%;background:${d < 0 ? '#6aaef5' : '#f0878a'}"></i></span><span class="miss__v tnum">${fT(v)}</span><span class="miss__d tnum">${exact ? 'spot on' : `${fDelta1(d)} ${d > 0 ? 'warm' : 'cold'}`}</span></div>`;
+      }).join('')}</div><p class="hint" style="margin:8px 0 0">What each source had for ${esc(clockLabel(o.t))}, next to the station’s reading. Closest first.</p>`;
+    }
+  } else {
+    const why = isNum(o.st.dz) && Math.abs(o.st.dz) > 250 ? `${Math.round(U.elev(Math.abs(o.st.dz)) / 100) * 100} ${U.elevU()} ${o.st.dz > 0 ? 'higher' : 'lower'}` : `${fDist(o.st.km)} away`;
+    body = `<p class="hint" style="margin:8px 0 0">This station is ${why}, so it isn’t a fair check of the models here.</p>`;
+  }
+  return `<div class="card"><div class="card__title">${ico('therm')}Measured nearby<span class="spacer">${esc(clockLabel(o.t))}</span></div>
+    <div class="obs"><div class="tile__value tnum">${fT(o.temp)}</div><div><div class="obs__st">${esc(o.st.name)}</div><div class="faint small">${fDist(o.st.km)} away${isNum(o.st.elev) ? ` · ${fElev(o.st.elev)} ${U.elevU()}` : ''}</div></div></div>
+    ${bits.length ? `<p class="muted small" style="margin-top:6px">${esc(bits.join(' · '))}</p>` : ''}${body}</div>`;
+}
+
+/* -------------------------------------------- several models in one request
+   Hourly values from Open-Meteo for many models at once. If one model isn't
+   available for the request, each model is asked for on its own.
+   Returns { sourceId: { time:[ms], vars: { name: [values] } } }               */
+function omSources(place) {
+  return SOURCES.filter((s) => s.kind === 'om' && settings.enabled[s.id] && !(s.usOnly && place.cc && !isUS(place)));
+}
+async function fetchMulti(base, vars, srcs, D) {
+  const first = (s) => D?.src?.[s.id]?.model || s.models[0];
+  const read = (j, pairs) => {
+    const h = j.hourly || {}, out = {};
+    if (!h.time) return out;
+    for (const [s, model] of pairs) {
+      const col = {};
+      for (const v of vars) col[v] = h[`${v}_${model}`] || (pairs.length === 1 ? h[v] : null) || null;
+      if (Object.values(col).some((c) => c && c.some(isNum))) out[s.id] = { time: h.time.map((t) => t * 1000), vars: col };
+    }
+    return out;
+  };
+  const url = (models) => `${base}&hourly=${vars.join(',')}&timeformat=unixtime&models=${models.join(',')}`;
+  const pairs = srcs.map((s) => [s, first(s)]);
+  let out = {}, err = null;
+  try { out = read(await getJSON(url(pairs.map((p) => p[1])), { timeout: 25000 }), pairs); }
+  catch (e) { if (e.status !== 400) throw e; err = e; }
+  if (Object.keys(out).length) return out;
+  await Promise.all(srcs.map(async (s) => {
+    for (const model of new Set([first(s), ...s.models])) {
+      try {
+        const r = read(await getJSON(url([model]), { timeout: 25000 }), [[s, model]]);
+        if (r[s.id]) { out[s.id] = r[s.id]; return; }
+      } catch (e) { err = e; if (e.status !== 400) return; }
+    }
+  }));
+  if (!Object.keys(out).length) throw err || new Error('No data for this location');
+  return out;
+}
+const placeKey = (p) => `${c4(p.lat)},${c4(p.lon)}`;
+// small per-place store on this phone, newest few places only
+function keepFor(name, key, val, max = 8) {
+  const all = LS.get(name, {});
+  all[key] = val;
+  const keys = Object.keys(all).sort((a, b) => all[b].ts - all[a].ts);
+  keys.slice(max).forEach((k) => delete all[k]);
+  LS.set(name, all);
+}
+
+/* ------------------------------------------------------ what changed
+   Compares today's model runs with the runs from about a day earlier.   */
+const prevRun = () => Math.floor((Date.now() - 24 * HOUR) / (12 * HOUR)) * 12 * HOUR;
+async function fetchPrev(place, D) {
+  const run = prevRun();
+  const srcs = omSources(place);
+  if (!srcs.length) return null;
+  const base = `https://single-runs-api.open-meteo.com/v1/forecast?latitude=${c4(place.lat)}&longitude=${c4(place.lon)}&run=${new Date(run).toISOString().slice(0, 16)}&forecast_days=9`;
+  const got = await fetchMulti(base, ['temperature_2m', 'precipitation', 'snowfall'], srcs, D);
+  const src = {};
+  for (const [id, { time, vars }] of Object.entries(got)) {
+    const rec = time.map((t, i) => ({ t, temp: vars.temperature_2m?.[i], precip: vars.precipitation?.[i], snow: vars.snowfall?.[i], dur: 1 })).filter((r) => isNum(r.temp));
+    const days = {};
+    for (const [k, d] of Object.entries(computeDaily(rec, ''))) if (d.cover >= 23) days[k] = { hi: d.hi, lo: d.lo, precip: d.precip, snow: d.snow };
+    src[id] = days;
+  }
+  return { ts: Date.now(), run, src };
+}
+function changeList(M) {
+  const P = state.data.prev;
+  if (!P || !P.src) return null;
+  const out = [];
+  let compared = 0;
+  for (const day of M.days.slice(0, 8)) {
+    const k = day.date;
+    if (k === M.todayKey && localHour(M.now) >= 12) continue; // most of today has already happened
+    const both = M.active.filter((s) => P.src[s.id]?.[k] && M.comp[s.id]?.[k]?.cover >= 23);
+    if (!both.length || (both.length < 2 && M.active.length > 1)) continue;
+    compared++;
+    const pair = (key) => {
+      const ok = both.filter((s) => isNum(P.src[s.id][k][key]) && isNum(M.comp[s.id][k][key]));
+      return ok.length ? { a: median(ok.map((s) => P.src[s.id][k][key])), b: median(ok.map((s) => M.comp[s.id][k][key])), n: ok.length } : null;
+    };
+    const hi = pair('hi'), lo = pair('lo'), sn = pair('snow'), pr = pair('precip');
+    const add = (what, p, score, f, up, down) => out.push({ k, what, from: f(p.a), to: f(p.b), up: p.b > p.a, word: p.b > p.a ? up : down, score, n: p.n });
+    let snowy = false;
+    if (sn && Math.max(sn.a, sn.b) >= 1.2) {
+      snowy = true;
+      const d = Math.abs(sn.b - sn.a);
+      if (d >= 2 && d / Math.max(sn.a, sn.b) >= 0.25) add('Snow', sn, d / 2.5 + 1, (v) => fSnow(v, true), 'more snow', 'less snow');
+    }
+    if (!snowy && pr) {
+      const d = Math.abs(pr.b - pr.a);
+      if (d >= 2.5 && d / Math.max(pr.a, pr.b) >= 0.4) add('Rain', pr, d / 4, (v) => fPrecip(v, true), 'wetter', 'drier');
+    }
+    if (hi && Math.abs(hi.b - hi.a) >= 2.2) add('High', hi, Math.abs(hi.b - hi.a) / 2.2, fT, 'warmer', 'colder');
+    if (lo && Math.abs(lo.b - lo.a) >= 2.8) add('Low', lo, Math.abs(lo.b - lo.a) / 2.8, fT, 'warmer', 'colder');
+  }
+  if (!compared) return null;
+  const top = [...out].sort((a, b) => b.score - a.score).slice(0, 5).sort((a, b) => (a.k < b.k ? -1 : a.k > b.k ? 1 : 0));
+  return { list: top, more: out.length - top.length };
+}
+function changesHTML(M) {
+  const D = state.data;
+  const wrap = (inner, when) => `<div class="card"><div class="card__title">${ico('trend')}What changed<span class="spacer">${when ? 'since ' + esc(when) : ''}</span></div>${inner}</div>`;
+  const c = changeList(M);
+  if (!c) return D.prevError ? wrap(`<p class="muted small">Couldn’t get yesterday’s forecast to compare: ${esc(D.prevError)}</p>`) : '';
+  const when = whenLabel(D.prev.run);
+  if (!c.list.length) return wrap('<p style="font-size:15px">The forecast is holding steady. No big changes in the days ahead.</p>', when);
+  return wrap(`${c.list.map((x) => `<div class="chg"><span class="chg__d">${x.k === M.todayKey ? 'Today' : dayShort(x.k)}</span><span class="chg__w">${x.what}</span><span class="chg__v tnum"><span class="faint">${x.from}</span> → <b>${x.to}</b></span><span class="chg__t">${x.word}</span></div>`).join('')}
+    <p class="hint" style="margin:8px 0 0">Middle value of the same models, then and now.${c.more > 0 ? ` ${c.more} smaller change${c.more > 1 ? 's' : ''} not shown.` : ''}</p>`, when);
+}
+
+/* ------------------------------------------------------ model scorecard
+   For the past 7 days: what each model predicted 1 and 3 days ahead,
+   checked against hourly readings from the nearest weather station.      */
+const SCORE_DAYS = 7, SCORE_MIN = 72;
+async function stationHistory(st) {
+  const start = Date.now() - SCORE_DAYS * 24 * HOUR;
+  const iso = (ms) => new Date(ms).toISOString().slice(0, 19) + 'Z';
+  const pts = [];
+  let end = Date.now();
+  for (let page = 0; page < 5; page++) { // some stations report every 5 minutes
+    const j = await getJSON(`https://api.weather.gov/stations/${encodeURIComponent(st.id)}/observations?start=${iso(start)}&end=${iso(end)}&limit=500`, { timeout: 25000 });
+    const f = j.features || [];
+    let oldest = Infinity;
+    for (const x of f) {
+      const t = Date.parse(x.properties?.timestamp), v = obsTemp(x.properties?.temperature);
+      if (isNum(t)) { oldest = Math.min(oldest, t); if (v != null) pts.push({ t, v }); }
+    }
+    if (f.length < 500 || oldest <= start + HOUR || oldest >= end) break;
+    end = oldest;
+  }
+  // nearest reading within 20 minutes of each whole hour
+  const by = new Map();
+  for (const p of pts) {
+    const h = Math.round(p.t / HOUR) * HOUR, d = Math.abs(p.t - h);
+    if (d <= 20 * 60e3 && (!by.has(h) || d < by.get(h).d)) by.set(h, { d, v: p.v });
+  }
+  return new Map([...by].map(([h, x]) => [h, x.v]));
+}
+async function fetchScore(place, D) {
+  const srcs = omSources(place);
+  const asked = srcs.map((s) => s.id).join(',');
+  const none = (why) => ({ ts: Date.now(), asked, none: why });
+  if (!srcs.length) return none('Turn on more of the free models in Settings to compare them.');
+  const stations = (await nearbyStations(place, D.base?.elevation)).filter(stationFits).slice(0, 3);
+  let st = null, truth = null;
+  for (const s of stations) {
+    let h;
+    try { h = await stationHistory(s); } catch (e) { if (!e.status || e.status === 429 || e.status >= 500) throw e; continue; }
+    if (h.size >= SCORE_MIN) { st = s; truth = h; break; }
+  }
+  if (!st) return none('No weather station close enough, at a similar elevation, to check the models here.');
+  const base = `https://previous-runs-api.open-meteo.com/v1/forecast?latitude=${c4(st.lat)}&longitude=${c4(st.lon)}${isNum(st.elev) ? `&elevation=${Math.round(st.elev)}` : ''}&past_days=${SCORE_DAYS}&forecast_days=1`;
+  const V = { d1: 'temperature_2m_previous_day1', d3: 'temperature_2m_previous_day3' };
+  const got = await fetchMulti(base, Object.values(V), srcs, D);
+  const res = {};
+  for (const [lead, name] of Object.entries(V)) {
+    const maps = {};
+    for (const [id, { time, vars }] of Object.entries(got)) {
+      const m = new Map();
+      time.forEach((t, i) => { const v = vars[name]?.[i]; if (isNum(v) && truth.has(t)) m.set(t, v); });
+      if (m.size >= Math.max(SCORE_MIN * 0.8, truth.size * 0.6)) maps[id] = m;
+    }
+    // judge every model on the same hours
+    const ids = Object.keys(maps);
+    const hours = [...truth.keys()].filter((h) => ids.every((id) => maps[id].has(h)));
+    if (hours.length < SCORE_MIN / 2) continue;
+    for (const id of ids) {
+      const e = hours.map((h) => maps[id].get(h) - truth.get(h));
+      (res[id] ||= {})[lead] = { mae: sum(e.map(Math.abs)) / e.length, bias: sum(e) / e.length, n: e.length };
+    }
+  }
+  const rows = Object.entries(res).filter(([, r]) => r.d1).map(([id, r]) => ({ id, ...r, score: r.d3 ? (r.d1.mae + r.d3.mae) / 2 : r.d1.mae }))
+    .sort((a, b) => a.score - b.score);
+  if (!rows.length) return none('Not enough past forecasts to compare yet.');
+  // Closer models count for more: weight = (typical miss ÷ its miss)², kept between 0.4 and 2.5.
+  const typical = median(rows.map((r) => r.score));
+  rows.forEach((r) => { r.w = clamp((Math.max(typical, 0.3) / Math.max(r.score, 0.3)) ** 2, 0.4, 2.5); });
+  return { ts: Date.now(), asked, st, rows, hours: rows[0].d1.n };
+}
+// weighted middle value; with equal weights this is the ordinary median
+function wmedian(items) { // [{ v, w }]
+  const a = items.filter((x) => isNum(x.v)).sort((x, y) => x.v - y.v);
+  if (a.length < 3) return median(a.map((x) => x.v));
+  const W = sum(a.map((x) => x.w));
+  let c = 0;
+  const pos = a.map((x) => { const p = (c + x.w / 2) / W; c += x.w; return p; });
+  const i = pos.findIndex((p) => p >= 0.5);
+  if (i <= 0) return a[Math.max(0, i)].v;
+  return a[i - 1].v + ((a[i].v - a[i - 1].v) * (0.5 - pos[i - 1])) / (pos[i] - pos[i - 1]);
+}
+function sourceWeights() {
+  const S = state.data?.score;
+  if (settings.weighted === false || !S || !S.rows || S.rows.length < 2) return null;
+  return Object.fromEntries(S.rows.map((r) => [r.id, r.w]));
+}
+function scoreHTML(M) {
+  const D = state.data, S = D.score;
+  const wrap = (inner, side) => `<div class="card"><div class="card__title">${ico('target')}Model scorecard<span class="spacer">${side || ''}</span></div>${inner}</div>`;
+  if (!S) return D.scoreError ? wrap(`<p class="muted small">Couldn’t check the models just now: ${esc(D.scoreError)}</p>`) : '';
+  if (S.none) return wrap(`<p class="muted small">${esc(S.none)}</p>`);
+  const best = S.rows[0], on = settings.weighted !== false;
+  const bias = (r) => { const b = r.d1.bias; return Math.abs(b) < 0.4 ? 'about right' : `${fDelta1(b)} ${b > 0 ? 'warm' : 'cold'}`; };
+  const extra = M.active.filter((s) => !S.rows.some((r) => r.id === s.id)).map((s) => s.name);
+  return wrap(`<p style="font-size:15px;line-height:1.4;margin-bottom:8px"><b>${esc(SRC[best.id].name)}</b> has been closest here: off by ${fDelta1(best.d1.mae)} on average, a day ahead.</p>
+    <table class="dtable"><thead><tr><th>Source</th><th>1 day ahead</th><th>3 days</th><th>Tends to run</th></tr></thead><tbody>${S.rows.map((r) => { const s = SRC[r.id]; return `<tr><td><span class="nm"><span class="swatch${s.dash ? ' swatch--dash' : ''}" style="background:${s.color};color:${s.color};width:12px"></span>${esc(s.name)}</span></td><td>${fDelta1(r.d1.mae)}</td><td>${r.d3 ? fDelta1(r.d3.mae) : '—'}</td><td>${bias(r)}</td></tr>`; }).join('')}</tbody></table>
+    <div class="set-row" style="padding:10px 0 0;min-height:0;margin-top:8px"><div class="set-row__main"><div class="set-row__title">Trust accurate models more</div><div class="set-row__sub">Temperature medians lean toward the models at the top of this list.</div></div>
+      <label class="switch"><input type="checkbox" id="weightToggle" ${on ? 'checked' : ''} aria-label="Trust accurate models more"><span></span></label></div>
+    <p class="hint" style="margin:10px 0 0">Average temperature miss over ${S.hours} hours in the past ${SCORE_DAYS} days, against readings at ${esc(S.st.name)} (${fDist(S.st.km)} away). One week is a short test, so expect the order to shift.${extra.length ? ` Not scored, because their past forecasts aren’t available: ${esc(extra.join(', '))}.` : ''}</p>`, 'past 7 days');
+}
+
+/* ---------- loading the extras: after the forecast itself, lowest priority */
+let extrasBusy = null;
+function attachExtras(place, D) { // whatever this phone already has for the place
+  const k = placeKey(place);
+  const p = LS.get('wx.prev', {})[k], s = LS.get('wx.score', {})[k];
+  D.prev = p && Date.now() - p.run < 60 * HOUR ? p : null;
+  D.score = s && Date.now() - s.ts < 48 * HOUR ? s : null;
+}
+const extrasRetry = {}; // key -> don't ask again before this time
+async function loadExtras(token) {
+  const D = state.data, place = state.place;
+  if (!D || !place || extrasBusy === token) return;
+  extrasBusy = token;
+  const k = placeKey(place), live = () => token === loadToken;
+  const run = async (name, fn) => {
+    const rk = name + k;
+    if ((extrasRetry[rk] || 0) > Date.now()) return;
+    try {
+      const v = await fn();
+      if (v) keepFor('wx.' + name, k, v);
+      if (live()) { D[name] = v; D[name + 'Error'] = null; renderSoon(); }
+    } catch (e) {
+      extrasRetry[rk] = Date.now() + 10 * 60e3;
+      // outside NWS coverage there are no stations: leave the card out
+      if (live() && !(name === 'score' && e.status === 404)) { D[name + 'Error'] = e.message || 'Failed'; renderSoon(); }
+    }
+  };
+  try {
+    if (!D.prev || D.prev.run !== prevRun()) await run('prev', () => fetchPrev(place, D));
+    const asked = omSources(place).map((s) => s.id).join(',');
+    const S = D.score;
+    if (live() && (!place.cc || isUS(place)) && (!S || S.asked !== asked || Date.now() - S.ts > 12 * HOUR)) await run('score', () => fetchScore(place, D));
+    if (live() && D.base) LS.set('wx.cache', D);
+  } finally { if (extrasBusy === token) extrasBusy = null; }
 }
 
 /* ------------------------------------------------------------- the model
@@ -925,6 +1268,9 @@ function buildModel() {
   const active = SOURCES.filter((s) => settings.enabled[s.id] && D.src[s.id]);
   const series = {};
   const daily = {};
+  const compAll = {};
+  const wt = sourceWeights();
+  const mid = (list) => (wt ? wmedian(list.map(({ s, v }) => ({ v, w: wt[s.id] ?? 1 }))) : median(list.map((x) => x.v)));
   for (const s of active) {
     const r = D.src[s.id];
     const arr = new Array(grid.length).fill(null);
@@ -933,6 +1279,7 @@ function buildModel() {
 
     // daily: API daily where available; otherwise computed from hourly
     const comp = computeDaily(r.hourly, todayKey);
+    compAll[s.id] = comp;
     const map = {};
     const ok = (k) => comp[k] && (k === todayKey ? comp[k].cover >= 1 : comp[k].cover >= 18);
     if (r.daily && r.daily.length && !r.preferComputed) {
@@ -969,9 +1316,11 @@ function buildModel() {
   const stat = (i, key) => {
     const ck = key + i;
     if (ck in statCache) return statCache[ck];
-    const vals = [];
-    for (const s of active) { const r = series[s.id][i]; if (r && isNum(r[key])) vals.push(r[key]); }
-    const res = vals.length ? { med: median(vals), min: Math.min(...vals), max: Math.max(...vals), n: vals.length } : null;
+    const list = [];
+    for (const s of active) { const r = series[s.id][i]; if (r && isNum(r[key])) list.push({ s, v: r[key] }); }
+    const vals = list.map((x) => x.v);
+    // only temperature has been checked against readings, so only it is weighted
+    const res = vals.length ? { med: key === 'temp' || key === 'feels' ? mid(list) : median(vals), min: Math.min(...vals), max: Math.max(...vals), n: vals.length } : null;
     statCache[ck] = res;
     return res;
   };
@@ -990,7 +1339,7 @@ function buildModel() {
     if (!his.length && !bd) continue;
     days.push({
       date: k, per,
-      hi: his.length ? median(his) : bd?.hi, lo: los.length ? median(los) : bd?.lo,
+      hi: his.length ? mid(per.map((x) => ({ s: x.s, v: x.d.hi }))) : bd?.hi, lo: los.length ? mid(per.map((x) => ({ s: x.s, v: x.d.lo }))) : bd?.lo,
       hiMin: his.length ? Math.min(...his) : null, hiMax: his.length ? Math.max(...his) : null,
       loMin: los.length ? Math.min(...los) : null, loMax: los.length ? Math.max(...los) : null,
       pop: median(per.map((x) => x.d.pop)), precip: median(per.map((x) => x.d.precip)),
@@ -1010,7 +1359,7 @@ function buildModel() {
     const t = grid[i];
     return b.find((h) => Math.abs(h.t - t) <= 31 * 60e3) || null;
   };
-  return { grid, active, series, daily, days, stat, isDayAt, baseAt, todayKey, sun, now };
+  return { grid, active, series, daily, comp: compAll, weighted: !!wt, days, stat, isDayAt, baseAt, todayKey, sun, now };
 }
 
 /* ------------------------------------------------------------- rendering */
@@ -1055,13 +1404,16 @@ function render() {
     heroHTML(M),
     hourlyHTML(M),
     dailyHTML(M),
+    changesHTML(M),
     alertsHTML(),
     mapCardHTML(),
     glance.length ? glanceHTML() : '',
+    obsHTML(M),
     snowHTML(M),
     nowcastHTML(M),
     compareHTML(M),
     gridHTML(M),
+    scoreHTML(M),
     afdHTML(),
     tilesHTML(M),
     glance.length ? '' : glanceSetupHTML(),
@@ -1117,6 +1469,7 @@ function heroHTML(M) {
     <div class="hero__temp tnum">${fT(temp)}</div>
     <div class="hero__cond">${wxIcon(code, day)}<span>${esc(condLabel(code, day))}</span></div>
     ${today ? `<div class="hero__hl">H:${fT(today.hi)}&nbsp;&nbsp;L:${fT(today.lo)}${isNum(cur?.feels) ? `&nbsp;&nbsp;<span class="muted">Feels ${fT(cur.feels)}</span>` : ''}</div>` : ''}
+    ${obsLineHTML()}
     ${M.active.length ? `<div class="hero__models"><span class="dots">${dots}</span><span>${M.active.length} sources${nowRange ? ' · ' + nowRange : ''}</span></div>` : ''}
     <p class="hero__summary">${esc(summary(M))}</p>
   </section>`;
@@ -1207,7 +1560,7 @@ function snowHTML(M) {
   return `<div class="card"><div class="card__title">${ico('snow')}Snow outlook<span class="spacer">${U.snowU()} · totals</span></div>
     <table class="dtable"><thead><tr><th>Source</th>${windows.map(([, l]) => `<th>${l}</th>`).join('')}</tr></thead><tbody>${rows}${med}${rng}</tbody></table>
     ${notes.length ? `<p class="insight">${esc(notes.join(' · '))}. Snow falls above roughly 1,000 ft below the freezing level.</p>` : ''}
-    <p class="hint" style="margin:6px 0 0">Each source’s own snowfall total. “—” means that source doesn’t forecast snow amounts or doesn’t reach that far. MET Norway gives no snow totals.</p></div>`;
+    <p class="hint" style="margin:6px 0 0">Each source’s own snowfall total. “—” means that source doesn’t forecast snow amounts or doesn’t reach that far. MET Norway gives no snow totals.</p>${T[0] && T[0].med >= 0.5 ? roadsHTML(state.place) : ''}</div>`;
 }
 
 /* ---------- NWS forecaster discussion */
@@ -1623,7 +1976,7 @@ function dailyHTML(M) {
     </button>`;
   }).join('');
   return `<div class="card"><div class="card__title">${ico('cal')}${M.days.length}-day forecast<span class="spacer">tap a day</span></div>${rows}
-    <p class="hint" style="margin:10px 0 0">Bars show the median low–high; the faint band shows the full range across sources. <span class="agree--good">±2°</span> = sources agree, <span class="agree--warn">±4°</span> = some doubt, <span class="agree--bad">±6°</span> = low confidence. Snow amounts (light blue) are the median of sources that forecast snow. The second number is how many sources reach that day.</p></div>`;
+    <p class="hint" style="margin:10px 0 0">Bars show the median low–high${M.weighted ? ' (leaning toward the models that have been most accurate here)' : ''}; the faint band shows the full range across sources. <span class="agree--good">±2°</span> = sources agree, <span class="agree--warn">±4°</span> = some doubt, <span class="agree--bad">±6°</span> = low confidence. Snow amounts (light blue) are the median of sources that forecast snow. The second number is how many sources reach that day.</p></div>`;
 }
 
 /* ---------- day sheet */
@@ -1823,6 +2176,8 @@ function ico(n) {
     text: '<path d="M4 6h16M4 11h16M4 16h10"/>',
     mountain: '<path d="M2.5 19.5l7-12 4 6.5 2.5-3.5 5.5 9z"/>',
     map: '<path d="M9 4L3 6.5v13.5l6-2.5 6 2.5 6-2.5V4l-6 2.5z"/><path d="M9 4v13.5M15 6.5V20"/>',
+    trend: '<path d="M4 8h13M13 4l4 4-4 4M20 16H7M11 12l-4 4 4 4"/>',
+    target: '<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4"/><circle cx="12" cy="12" r=".6"/>',
     pin: '<path d="M12 21s-6.5-5.6-6.5-11a6.5 6.5 0 0 1 13 0c0 5.4-6.5 11-6.5 11z"/><circle cx="12" cy="10" r="2.3"/>',
     snow: '<path d="M12 2.5v19M3.8 7.2l16.4 9.6M3.8 16.8l16.4-9.6M9.5 4l2.5 2 2.5-2M9.5 20l2.5-2 2.5 2"/>',
   }[n] || '';
@@ -1941,6 +2296,9 @@ function renderSaved() {
 function choosePlace(p) {
   state.places = [p, ...state.places.filter((x) => !(Math.abs(x.lat - p.lat) < 1e-3 && Math.abs(x.lon - p.lon) < 1e-3))].slice(0, 15);
   LS.set('wx.places', state.places);
+  showPlace(p);
+}
+function showPlace(p) {
   closeSheet();
   state.ui.scrub = 0;
   window.scrollTo({ top: 0 });
@@ -2019,6 +2377,11 @@ $('#scrim').addEventListener('click', () => closeSheet());
 $('#searchInput').addEventListener('input', (e) => { clearTimeout(searchTimer); searchTimer = setTimeout(() => doSearch(e.target.value), 280); });
 $('#searchInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') { clearTimeout(searchTimer); doSearch(e.target.value).then(() => { if (lastResults.length === 1) $('[data-action="pick"]')?.click(); }); } });
 
+document.addEventListener('change', (e) => {
+  if (e.target.id !== 'weightToggle') return;
+  settings.weighted = e.target.checked; saveSettings(); render();
+});
+
 let settingsDirty = false;
 $('#settingsBody').addEventListener('change', (e) => {
   const t = e.target;
@@ -2075,7 +2438,7 @@ let glanceData = LS.get('wx.glanceData', null); // { ts, key, stops: [{ tz, mode
 let glanceLoading = false, glanceDirty = false;
 const glanceModels = () => { const w = GLANCE_MODELS.filter(([id]) => settings.enabled[id] !== false); return w.length ? w : GLANCE_MODELS; };
 const glanceCoords = () => glance.map((p) => `${c4(p.lat)},${c4(p.lon)}`).join('|');
-const glanceKey = () => glanceCoords() + '#' + glanceModels().map((m) => m[0]).join(',');
+const glanceKey = () => 'v2|' + glanceCoords() + '#' + glanceModels().map((m) => m[0]).join(',');
 const saveGlance = () => { LS.set('wx.glance', glance); glanceDirty = true; };
 const LEVEL_COLOR = { good: 'var(--good)', warn: 'var(--warn)', serious: 'var(--serious)', critical: 'var(--critical)' };
 
@@ -2101,7 +2464,7 @@ async function fetchGlance(list) {
   const ids = glanceModels();
   // past_days=1 lets us tell whether roads were wet in the hours before now (black ice)
   const base = `https://api.open-meteo.com/v1/forecast?latitude=${list.map((p) => c4(p.lat)).join(',')}&longitude=${list.map((p) => c4(p.lon)).join(',')}` +
-    `&hourly=${GLANCE_VARS}&timezone=auto&timeformat=unixtime&past_days=1&forecast_days=1&wind_speed_unit=kmh`;
+    `&hourly=${GLANCE_VARS}&timezone=auto&timeformat=unixtime&past_days=1&forecast_days=2&wind_speed_unit=kmh`;
   const asArr = (j) => (Array.isArray(j) ? j : [j]);
   try {
     const arr = asArr(await getJSON(`${base}&models=${ids.map((x) => x[1]).join(',')}`, { ttl: 10 * 60e3 }));
@@ -2120,7 +2483,9 @@ async function fetchGlance(list) {
   }
 }
 async function loadGlance(force) {
-  if (!glance.length || glanceLoading) return;
+  if (!glance.length) return;
+  loadGlanceAlerts(force);
+  if (glanceLoading) return;
   const key = glanceKey();
   const have = glanceData && glanceData.key === key && glanceData.stops;
   if (!force && have && !glanceData.error && Date.now() - glanceData.ts < 10 * 60e3) return;
@@ -2177,6 +2542,98 @@ function glanceNow(stop, t) {
   };
 }
 
+/* ---------- NWS alerts for the pinned places */
+let glanceAlerts = LS.get('wx.glanceAlerts', {}); // "lat,lon" -> { ts, list, failed? }
+let glanceAlertsBusy = false;
+const glanceUS = (p) => !p.cc || isUS(p);
+async function loadGlanceAlerts(force) {
+  if (glanceAlertsBusy) return;
+  const need = glance.filter((p) => { const a = glanceAlerts[placeKey(p)]; return glanceUS(p) && (force || !a || a.failed || Date.now() - a.ts > 5 * 60e3); });
+  if (!need.length) return;
+  glanceAlertsBusy = true;
+  try {
+    await Promise.all(need.map(async (p) => {
+      const k = placeKey(p);
+      try {
+        const list = (await fetchAlerts(p)).map((a) => ({ ...a, desc: String(a.desc || '').slice(0, 2500), instr: String(a.instr || '').slice(0, 1200) }));
+        glanceAlerts[k] = { ts: Date.now(), list };
+      } catch (e) {
+        // outside NWS coverage is not a failure; anything else must not look like "no alerts"
+        glanceAlerts[k] = e.status === 404 || e.status === 400 ? { ts: Date.now(), list: [] } : { ...(glanceAlerts[k] || { ts: 0, list: [] }), failed: true };
+      }
+    }));
+    const keep = new Set(glance.map(placeKey));
+    Object.keys(glanceAlerts).forEach((k) => { if (!keep.has(k)) delete glanceAlerts[k]; });
+    LS.set('wx.glanceAlerts', glanceAlerts);
+  } finally { glanceAlertsBusy = false; renderSoon(); }
+}
+const ALERT_RANK = { extreme: 3, severe: 3, moderate: 2, minor: 1 };
+function alertsFor(p) { // still in force, worst first
+  const a = glanceAlerts[placeKey(p)];
+  if (!a) return [];
+  const rank = (x) => ALERT_RANK[(x.severity || '').toLowerCase()] || 1;
+  return a.list.filter((x) => { const e = Date.parse(x.ends); return !isNum(e) || e > Date.now(); }).sort((x, y) => rank(y) - rank(x));
+}
+const alertClass = (x) => { const r = ALERT_RANK[(x.severity || '').toLowerCase()] || 1; return r === 3 ? '' : r === 2 ? 'alert--moderate' : 'alert--minor'; };
+
+/* ---------- official road reports, shown when snow or ice is likely */
+const ROADS = {
+  ID: ['Idaho 511', 'https://511.idaho.gov/'],
+  WA: ['WSDOT road map', 'https://wsdot.com/travel/real-time/map/'],
+  MT: ['Montana 511', 'https://www.511mt.net/'],
+};
+function roadLinks(p) {
+  const a = String(p.admin1 || ''), ids = [];
+  if (/Washington/.test(a)) ids.push('WA');
+  if (/Idaho/.test(a)) ids.push('ID');
+  if (/Montana/.test(a)) ids.push('MT');
+  if (!ids.length && a === 'Coordinates') { // typed-in coordinates: go by the map
+    if (p.lat > 45.6 && p.lat < 49 && p.lon > -124.8 && p.lon < -117.04) ids.push('WA');
+    else if (p.lat > 45.6 && p.lat < 49 && p.lon >= -117.04 && p.lon < -115.7) ids.push('ID');
+  }
+  return ids.map((k) => ROADS[k]);
+}
+function roadsHTML(p) {
+  const L = roadLinks(p);
+  return L.length ? `<div class="roads">Road conditions: ${L.map(([n, u]) => `<a href="${u}" target="_blank" rel="noopener">${n} ↗</a>`).join('')}</div>` : '';
+}
+const WINTRY = /snow|ice|icy|freez|winter|blizzard|sleet|squall/i;
+
+/* ---------- the next 12 hours at one pinned place */
+function tzHour(tz, ms) { // label in the pinned place's own time zone
+  const o = imperial() ? { hour: 'numeric' } : { hour: '2-digit', hourCycle: 'h23' };
+  let f; try { f = new Intl.DateTimeFormat('en-US', { timeZone: tz || TZ, ...o }); } catch { f = new Intl.DateTimeFormat('en-US', o); }
+  return f.format(ms).replace(/\s/g, '');
+}
+function glanceHours(stop, now, n = 12) {
+  const h0 = Math.floor(now / HOUR) * HOUR, out = [];
+  const byT = Object.values(stop.models || {}).map((arr) => new Map(arr.map((r) => [r.t, r])));
+  for (let i = 0; i <= n; i++) {
+    const t = h0 + i * HOUR;
+    const R = byT.map((m) => m.get(t)).filter((r) => r && isNum(r.temp));
+    if (!R.length) continue;
+    const mid = (k) => median(R.map((r) => r[k]));
+    out.push({ t, temp: mid('temp'), pop: mid('pop'), snow: mid('snow'), precip: mid('precip'), code: dominantCode(R.map((r) => ({ code: r.code, w: 1 }))), isDay: R.find((r) => r.isDay != null)?.isDay ?? true });
+  }
+  return out;
+}
+function glanceMoreHTML(p, i, stop, now) {
+  const hrs = glanceHours(stop, now);
+  const cells = hrs.map((h, k) => `<div class="hour${k === 0 ? ' is-now' : ''}"><div class="hour__t">${k === 0 ? 'Now' : tzHour(stop.tz, h.t)}</div><div class="hour__icon">${wxIcon(h.code, h.isDay)}</div><div class="hour__pop">${isNum(h.pop) && h.pop >= 20 ? Math.round(h.pop / 10) * 10 + '%' : ''}</div><div class="hour__temp tnum">${fT(h.temp)}</div></div>`).join('');
+  const ahead = hrs.slice(1);
+  const snow = sum(ahead.map((h) => h.snow || 0)), wet = sum(ahead.map((h) => h.precip || 0));
+  const line = snow >= 0.25 ? `About ${fSnow(snow, true)} of snow in the next 12 hours.` : wet >= 0.25 ? `About ${fPrecip(wet, true)} of rain in the next 12 hours.` : 'Little or no precipitation in the next 12 hours.';
+  const k = placeKey(p);
+  const alerts = alertsFor(p).map((a, n) => {
+    const id = `${k}|${n}`, open = state.ui.openGA[id];
+    const e = Date.parse(a.ends);
+    return `<button class="alert ${alertClass(a)}${open ? ' is-open' : ''}" style="margin-bottom:8px" data-action="glance-alert" data-v="${esc(id)}"><div class="alert__head">${esc(a.event)}</div><div class="alert__meta">${isNum(e) ? `Until ${esc(dtf({ weekday: 'short', hour: 'numeric', minute: '2-digit' }).format(e))} · ` : ''}tap for details</div><div class="alert__body">${esc(a.desc || '')}${a.instr ? '\n\n' + esc(a.instr) : ''}</div></button>`;
+  }).join('');
+  const failed = glanceUS(p) && glanceAlerts[k]?.failed ? '<p class="hint" style="margin:0 0 8px;color:var(--serious)">Couldn’t check for weather alerts here just now.</p>' : '';
+  return `<div class="glance__more">${alerts}${failed}${hrs.length > 1 ? `<div class="hscroll" data-keep-scroll="glance">${cells}</div><p class="muted small" style="margin:8px 0 10px">${line}</p>` : ''}
+    <button class="btn btn--ghost glance__full" data-action="glance-go" data-i="${i}">Full forecast</button></div>`;
+}
+
 function glanceSetupHTML() {
   return `<div class="card"><div class="card__title">${ico('pin')}At a glance</div>
     <p class="muted" style="font-size:14.5px;line-height:1.45;margin-bottom:12px">Pin a few places you check often to see the weather there right now, side by side, without switching locations.</p>
@@ -2195,10 +2652,14 @@ function glanceHTML() {
   }
   const rows = glance.map((p, i) => {
     const d = glanceData.stops[i];
-    const name = `<div class="glance__name">${esc(p.name)}</div>`;
-    if (!d || d.error) return `<button class="glance" data-action="glance-go" data-i="${i}"><div>${name}<div class="glance__sub err">${esc(d?.error || 'No data')}</div></div></button>`;
-    const rep = glanceNow(d, now);
-    if (!rep) return `<button class="glance" data-action="glance-go" data-i="${i}"><div>${name}<div class="glance__sub">No forecast for this hour yet</div></div></button>`;
+    const al = alertsFor(p), open = state.ui.glanceOpen === placeKey(p);
+    const badge = al.length ? `<span class="badge ${alertClass(al[0])}">${esc(al[0].event)}${al.length > 1 ? ` +${al.length - 1}` : ''}</span>` : '';
+    const name = `<div class="glance__name">${esc(p.name)}</div>${badge}`;
+    const rep = d && !d.error ? glanceNow(d, now) : null;
+    if (!rep) {
+      return `<div class="glance-item"><button class="glance" data-action="glance-toggle" data-i="${i}" aria-expanded="${open}"><div>${name}<div class="glance__sub${d && !d.error ? '' : ' err'}">${d && !d.error ? 'No forecast for this hour yet' : esc(d?.error || 'No data')}</div></div></button>${open ? glanceMoreHTML(p, i, d && !d.error ? d : { models: {} }, now) : ''}</div>`;
+    }
+    const icy = /Snow|snow|Freezing|freezing|Icy/.test(rep.flag) || al.some((a) => WINTRY.test(a.event || ''));
     const label = rep.flag || condLabel(rep.code, rep.isDay);
     const bits = [];
     if (isNum(rep.pop)) bits.push(`${Math.round(rep.pop)}% chance`);
@@ -2209,18 +2670,19 @@ function glanceHTML() {
       const s = SRC[id]; const w = (isNum(r.precip) && r.precip >= 0.1) || isWetCode(r.code);
       return `<i title="${esc(s.name)}" style="${w ? `background:${s.color}` : `box-shadow:inset 0 0 0 1.5px ${s.color}`}"></i>`;
     }).join('');
-    return `<button class="glance" data-action="glance-go" data-i="${i}">
+    return `<div class="glance-item"><button class="glance" data-action="glance-toggle" data-i="${i}" aria-expanded="${open}">
       <div class="glance__main">
         ${name}
         <div class="glance__status"><span class="status"><i style="background:${LEVEL_COLOR[rep.level]}"></i>${esc(label)}</span> ${bits.length ? `<span class="faint small">· ${esc(bits.join(' · '))}</span>` : ''}</div>
         <div class="glance__sub"><span class="stop__dots" aria-label="Filled dot = that model shows precipitation">${dots}</span>${esc(extra.join(' · '))}</div>
       </div>
       <div class="glance__wx">${wxIcon(rep.code, rep.isDay)}<div class="glance__temp tnum">${fT(rep.med)}</div><div class="faint small tnum">${rep.n > 1 ? rangeTxt(rep.min, rep.max, fT) : ''}</div></div>
-    </button>`;
+    </button>${icy ? roadsHTML(p) : ''}${open ? glanceMoreHTML(p, i, d, now) : ''}</div>`;
   }).join('');
+  const alertGap = glance.some((p) => glanceUS(p) && glanceAlerts[placeKey(p)]?.failed) ? ' Weather alerts couldn’t be checked for every place just now.' : '';
   const stale = glanceData.error ? ` Couldn’t refresh just now (${esc(glanceData.error)}), so these use the forecast from ${esc(clockLabel(glanceData.ts))}.` : '';
   return `<div class="card">${head}${rows}
-    <p class="hint" style="margin:8px 0 0">Median of the models for the current hour; the small range is lowest to highest. Dots are the models (filled = precipitation now). Tap a place for its full forecast.${stale}</p></div>`;
+    <p class="hint" style="margin:8px 0 0">Median of the models for the current hour; the small range is lowest to highest. Dots are the models (filled = precipitation now). Tap a place for its next 12 hours.${alertGap}${stale}</p></div>`;
 }
 
 function renderGlanceSheet() {
@@ -2277,7 +2739,9 @@ function glanceAction(a, el) {
   const i = +el.dataset.i;
   switch (a) {
     case 'glance-edit': $('#glanceSearch').value = ''; $('#glanceResults').innerHTML = ''; renderGlanceSheet(); openSheet('#sheetGlance'); return true;
-    case 'glance-go': if (glance[i]) choosePlace({ ...glance[i] }); return true;
+    case 'glance-toggle': { const k = glance[i] && placeKey(glance[i]); state.ui.glanceOpen = state.ui.glanceOpen === k ? null : k; render(); return true; }
+    case 'glance-alert': { const k = el.dataset.v; state.ui.openGA[k] = !state.ui.openGA[k]; el.classList.toggle('is-open'); return true; }
+    case 'glance-go': if (glance[i]) showPlace({ ...glance[i] }); return true; // just looking: doesn't join the saved places
     case 'glance-retry': loadGlance(true); renderSoon(0); return true;
     case 'glance-up': if (i > 0) { [glance[i - 1], glance[i]] = [glance[i], glance[i - 1]]; saveGlance(); renderGlanceSheet(); } return true;
     case 'glance-down': if (i < glance.length - 1) { [glance[i + 1], glance[i]] = [glance[i], glance[i + 1]]; saveGlance(); renderGlanceSheet(); } return true;
@@ -2732,8 +3196,10 @@ if ('serviceWorker' in navigator && location.protocol === 'https:') {
   const key = `${c4(state.place.lat)},${c4(state.place.lon)}`;
   if (cache && cache.key === key && Date.now() - cache.ts < 6 * 3600e3) {
     state.data = cache;
+    attachExtras(state.place, state.data);
     render();
     if (Date.now() - cache.ts > 10 * 60e3) load(state.place, { keepOld: true });
+    else loadExtras(loadToken);
   } else {
     load(state.place);
   }

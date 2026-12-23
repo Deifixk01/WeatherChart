@@ -20,7 +20,11 @@ An iPhone web app that puts forecasts from many weather models side by side, so 
   - **Radar** plays the last 50 minutes of National Weather Service NEXRAD radar, US only, using tiles from the Iowa Environmental Mesonet at Iowa State University.
   - **Model forecast** shows where each model puts rain (blue) and snow (purple) over the next 48 hours. Switch between GFS/HRRR, ECMWF, ICON, GEM, NBM and UK Met to compare them, and drag the slider or press play. If you move the map far away, tap "Load forecast for this area".
   - The base map is the US Geological Survey topo map, shown dark by default with a toggle to normal colors. Your pinned places are marked on the map.
-- **At a glance**: pin up to 8 places you check often. Each shows the weather for the current hour as the median of 6 models: temperature with the range across models, conditions, chance of precipitation, how many models show precipitation, and a flag for snow, freezing rain, possible icy roads, fog or gusty winds. Tap a place to open its full forecast, or tap **Edit** to add, reorder or remove places. The list is saved only on your phone, and one request covers every place.
+- **At a glance**: pin up to 8 places you check often. Each shows the weather for the current hour as the median of 6 models, how many models show precipitation, a flag for snow, freezing rain, possible icy roads, fog or gusty winds, and a badge for any National Weather Service alert there. Tap a place for its next 12 hours and the alert text, or **Full forecast** to open it. The list is saved only on your phone.
+- **Road conditions**: links to Idaho 511, the WSDOT road map or Montana 511 appear when a pinned place is flagged for snow or ice or has a winter alert, and in the snow outlook.
+- **Measured nearby** (US): the latest reading from a nearby National Weather Service station, and how far off each source was at that moment. Stations at a very different elevation are passed over when a better match exists, and aren't used to judge the models.
+- **What changed**: the biggest shifts in highs, lows, snow and rain between today's model runs and the runs from about a day earlier.
+- **Model scorecard** (US): how far off each model's temperature was over the past 7 days, 1 and 3 days ahead, against hourly station readings. With **Trust accurate models more** on, temperature medians lean toward the most accurate models. NWS, MET Norway and the API-key services can't be scored, so they count as average. Pinned places always use the plain median.
 - **Inland Northwest quick picks**: Spokane, Spokane Valley, Plummer, St. Maries, Coeur d'Alene, Post Falls, Sandpoint, Bonners Ferry, Kellogg, Moscow, Pullman, Lewiston, Colville, Ritzville, Lookout Pass, Schweitzer and Mount Spokane.
 - **Saved places**: search by "City, State, Country", ZIP code or coordinates. The app never asks for your location.
 - **Units**: °F/mph/in or °C/km/h/mm.
@@ -48,6 +52,7 @@ To update the app later, upload changed files to the repo again. The app picks u
 ## Connections the app makes
 
 - **Weather data, every time it opens or refreshes:** api.open-meteo.com, air-quality-api.open-meteo.com, api.weather.gov and api.met.no.
+- **Past forecasts, about twice a day per place:** single-runs-api.open-meteo.com (What changed) and previous-runs-api.open-meteo.com (Model scorecard).
 - **Map, only when the map is on screen:** basemap.nationalmap.gov for the USGS base map, and mesonet.agron.iastate.edu for radar tiles. The model forecast layer uses api.open-meteo.com.
 - **City search, only when you type:** geocoding-api.open-meteo.com.
 - **Optional API-key services, only if you add a key:** Visual Crossing, Tomorrow.io, WeatherAPI.com and OpenWeatherMap.
